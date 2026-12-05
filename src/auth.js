@@ -49,6 +49,9 @@ export function sessionUser(req) {
   return getSessionUser(raw)
 }
 
+// NB: always appendHeader, never setHeader — setHeader REPLACES any existing
+// Set-Cookie, so two cookie writes in one response (session + state clear)
+// would silently drop the first one.
 export function setSessionCookie(res, token) {
   const value = `${token}.${sign(token)}`
   const parts = [
@@ -59,11 +62,11 @@ export function setSessionCookie(res, token) {
     'Max-Age=2592000'
   ]
   if (config.cookieSecure) parts.push('Secure')
-  res.setHeader('Set-Cookie', parts.join('; '))
+  res.appendHeader('Set-Cookie', parts.join('; '))
 }
 
 export function clearSessionCookie(res) {
-  res.setHeader('Set-Cookie', `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${config.cookieSecure ? '; Secure' : ''}`)
+  res.appendHeader('Set-Cookie', `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${config.cookieSecure ? '; Secure' : ''}`)
 }
 
 export function startSession(user) {

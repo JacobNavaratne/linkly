@@ -211,7 +211,7 @@ async function handleCallback(req, res) {
 }
 
 function clearStateCookie(res) {
-  res.setHeader('Set-Cookie', `linkly_state=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${config.cookieSecure ? '; Secure' : ''}`)
+  res.appendHeader('Set-Cookie', `linkly_state=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${config.cookieSecure ? '; Secure' : ''}`)
 }
 
 // ---------- public APIs for navaratne.uk stubs ----------
