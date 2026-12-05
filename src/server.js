@@ -7,16 +7,18 @@ import { createServer } from 'node:http'
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto'
 import { config } from './config.js'
 import {
-  listRedirects, getRedirectByHost, getRedirectById, upsertRedirect, deleteRedirect,
+  listRedirects, listShorts, getRedirectByHost, getShortBySlug, getCnameBySlug, slugTaken,
+  getRedirectById, upsertRedirect, deleteRedirect,
   listPendingHosts, getPendingHost, insertPendingHost, setPendingSlackTs, markPendingLinked,
   removePendingHost, recordEvent, refStats, overviewStats, listUsers, findUserById,
-  findUserByEmail, upsertUser, setUserPerms, deleteUser, getAllSettings, setSetting, getSetting
+  findUserByEmail, upsertUser, setUserPerms, deleteUser, getAllSettings
 } from './db.js'
 import {
   authorizeUrl, makeState, verifyState, completeLogin, sessionUser, startSession,
   setSessionCookie, clearSessionCookie, endSession, can, isSuperAdmin, parseCookies, sign, safeEqual
 } from './auth.js'
 import { dmNewCname, editDmLinked, editDmRemoved, logToChannel, logHit } from './slack.js'
+import { discoverCnames, checkHost } from './dns.js'
 import { ukTime, esc, hostFromRequest, validUrl } from './util.js'
 import {
   loginPage, notAuthorisedPage, fallbackPage, gatePage, errorPage,
@@ -152,14 +154,14 @@ async function handleForeignHost(req, res, host) {
 function trySlug(req, res, path) {
   const slug = path.replace(/^\//, '').toLowerCase()
   if (!slug || slug.includes('/')) return false
-  const match = listRedirects().find((r) => r.slug && r.slug.toLowerCase() === slug)
+  const match = getCnameBySlug(slug)
   if (!match) return false
   if (!match.enabled) {
     send(res, 503, errorPage(503, 'This redirect is paused', `${match.host} is currently disabled.`))
     return true
   }
   const ms = 0
-  recordEvent({ kind: 'redirect', ref: match.slug, destination: match.destination, status: match.status_code, ms })
+  recordEvent({ kind: 'redirect', ref: `/${match.slug}`, destination: match.destination, status: match.status_code, ms })
   logHit(`➡️ \`/${match.slug}\` → ${match.destination} · ${match.status_code} · ${ukTime()}`)
   redirect(res, match.destination, match.status_code)
   return true
@@ -216,16 +218,14 @@ function clearStateCookie(res) {
 
 // ---------- public APIs for navaratne.uk stubs ----------
 
+// /api/shorts payload — every navaratne.uk short, read from the redirects table.
+// Disabled shorts keep an empty url so the landing can show "turned off" instead
+// of a bare 404; a slug that isn't a short at all is simply absent (real 404).
 function shortsConfig() {
-  const s = getAllSettings()
-  const enabled = new Set(s.shorts_enabled.split(',').map((x) => x.trim()).filter(Boolean))
   const out = {}
-  if (enabled.has('gh')) out.gh = { user: s.gh_username, url: `https://github.com/${s.gh_username}` }
-  if (enabled.has('ig')) out.ig = { url: s.ig_url }
-  if (enabled.has('fb')) out.fb = { url: s.fb_url }
-  if (enabled.has('slack')) out.slack = { url: s.slack_url }
-  if (enabled.has('linkedin')) out.linkedin = { url: s.linkedin_url }
-  if (enabled.has('lkd')) out.lkd = { url: s.linkedin_url }
+  for (const s of listShorts()) {
+    out[s.slug] = { url: s.enabled ? s.destination : '' }
+  }
   return out
 }
 
@@ -298,26 +298,54 @@ async function handleDashboard(req, res, user) {
     const pending = listPendingHosts()
     const redirects = listRedirects()
     const stats = {}
-    for (const r of redirects) stats[r.host] = refStats(r.host, 'redirect')
-    const hosts = ['/gh', '/gh/linkly', '/ig', '/fb', '/slack', '/linkedin', '/lkd']
-      .filter((h) => {
-        const key = h.slice(1).split('/')[0]
-        return shortsConfig()[key]
-      })
+    for (const r of redirects) {
+      stats[r.id] = r.kind === 'short'
+        ? refStats('/' + r.slug, 'short')
+        : refStats(r.host, 'redirect')
+    }
     return send(res, 200, redirectsPage({
-      user, pending, redirects, stats, hosts,
-      notice: url.searchParams.get('notice'), error: url.searchParams.get('error')
+      user, pending, redirects, stats,
+      notice: url.searchParams.get('notice'),
+      error: url.searchParams.get('error'),
+      search: {
+        ran: url.searchParams.get('searched') === '1',
+        found: Number(url.searchParams.get('found') || 0),
+        added: Number(url.searchParams.get('added') || 0),
+        source: url.searchParams.get('source') || ''
+      },
+      check: {
+        ran: url.searchParams.get('checked') === '1',
+        host: url.searchParams.get('checkHost') || '',
+        state: url.searchParams.get('state') || ''
+      }
     }))
   }
 
   // --- setup / edit ---
   if (path === '/setup' && method === 'GET') {
+    const error = url.searchParams.get('error')
+    // edit an existing redirect by id (kind comes from the row)
+    const id = Number(url.searchParams.get('id') || 0)
+    if (id) {
+      const row = getRedirectById(id)
+      if (row) {
+        return send(res, 200, setupPage({
+          user, host: row.host, redirect: row, isNew: false, kind: row.kind, error
+        }))
+      }
+    }
+    const kind = url.searchParams.get('kind') === 'short' ? 'short' : 'cname'
+    if (kind === 'short') {
+      const slug = (url.searchParams.get('slug') || '').toLowerCase()
+      const existing = slug ? getShortBySlug(slug) : null
+      return send(res, 200, setupPage({
+        user, host: '', redirect: existing, isNew: !existing, kind: 'short', error
+      }))
+    }
     const host = (url.searchParams.get('host') || '').toLowerCase()
-    if (!host) return send(res, 200, setupPage({ user, host: '', redirect: null, isNew: true }))
-    const existing = getRedirectByHost(host)
+    const existing = host ? getRedirectByHost(host) : null
     return send(res, 200, setupPage({
-      user, host, redirect: existing, isNew: !existing,
-      error: url.searchParams.get('error')
+      user, host, redirect: existing, isNew: !existing, kind: 'cname', error
     }))
   }
 
@@ -325,33 +353,67 @@ async function handleDashboard(req, res, user) {
     if (!csrfOk(req)) return send(res, 403, errorPage(403, 'Bad request'))
     if (!can(user, 'redirects')) return send(res, 403, errorPage(403, 'Not allowed'))
     const form = parseForm(await readBody(req))
-    const host = String(form.host || '').toLowerCase().trim()
+    const id = Number(form.id || 0)
+    const kind = form.kind === 'short' ? 'short' : 'cname'
     const destination = String(form.destination || '').trim()
+    const name = String(form.name || '').trim()
+    const status_code = Number(form.status_code) === 301 ? 301 : 302
+    const password = String(form.password || '').trim()
+    const enabled = form.enabled === '1'
 
-    if (!host || !/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(host)) {
-      return redirect(res, `/setup?host=${encodeURIComponent(host)}&error=${encodeURIComponent('Invalid host name.')}`)
-    }
+    // the back URL keeps whatever context sent us here (id for edits, kind/host for new)
+    const back = id
+      ? `/setup?id=${id}`
+      : `/setup?kind=${kind}${form.host ? `&host=${encodeURIComponent(String(form.host).toLowerCase())}` : ''}${form.slug ? `&slug=${encodeURIComponent(String(form.slug).toLowerCase())}` : ''}`
+    const fail = (msg) => redirect(res, `${back}&error=${encodeURIComponent(msg)}`)
+
     if (!validUrl(destination)) {
-      return redirect(res, `/setup?host=${encodeURIComponent(host)}&error=${encodeURIComponent('Destination must be a full http(s) URL.')}`)
+      return fail('Destination must be a full http(s) URL.')
+    }
+
+    // --- short link: navaratne.uk/<slug> ---
+    if (kind === 'short') {
+      const slug = String(form.slug || '').trim().toLowerCase()
+      if (!slug) return fail('Short slug is required, e.g. "gh".')
+      if (!/^[a-z0-9]([a-z0-9-_]*[a-z0-9])?$/.test(slug)) {
+        return fail('Slug must be letters, numbers, - or _ (and start with a letter or number).')
+      }
+      if (slugTaken(slug, 'short', id)) return fail('That short slug is already taken.')
+      if (slugTaken(slug, 'cname', id)) {
+        return fail(`"${slug}" is already used as a link.navaratne.uk path slug.`)
+      }
+
+      upsertRedirect({
+        id, kind: 'short', host: '', slug, name, destination,
+        status_code, password, enabled, created_by: user.email
+      })
+
+      logToChannel(id
+        ? `✏️ short link updated: navaratne.uk/${slug} → ${destination} (by ${user.email}) · ${ukTime()}`
+        : `🔗 short link created: navaratne.uk/${slug} → ${destination} (by ${user.email}) · ${ukTime()}`)
+      return redirect(res, `/?notice=${encodeURIComponent(`Short link saved: navaratne.uk/${slug} → ${destination}`)}`)
+    }
+
+    // --- cname redirect: <host> → destination ---
+    const host = String(form.host || '').toLowerCase().trim()
+    if (!host || !/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(host)) {
+      return fail('Invalid host name.')
     }
     const slug = String(form.slug || '').trim().toLowerCase()
-    if (slug && !/^[a-z0-9][a-z0-9-_]*$/.test(slug)) {
-      return redirect(res, `/setup?host=${encodeURIComponent(host)}&error=${encodeURIComponent('Slug must be letters, numbers, - or _.')}`)
+    if (slug && !/^[a-z0-9]([a-z0-9-_]*[a-z0-9])?$/.test(slug)) {
+      return fail('Slug must be letters, numbers, - or _ (and start with a letter or number).')
     }
-    if (slug && listRedirects().some((r) => r.slug === slug && r.host !== host)) {
-      return redirect(res, `/setup?host=${encodeURIComponent(host)}&error=${encodeURIComponent('That slug is already taken.')}`)
+    if (slugTaken(slug, 'cname', id)) {
+      return fail('That slug is already taken by another CNAME redirect.')
+    }
+    if (slugTaken(slug, 'short', id)) {
+      return fail(`"${slug}" is already a navaratne.uk short link.`)
     }
 
     const wasPending = !!getPendingHost(host)
-    const r = upsertRedirect({
-      host,
-      name: String(form.name || '').trim(),
-      destination,
-      slug,
-      status_code: Number(form.status_code) === 301 ? 301 : 302,
-      password: String(form.password || '').trim(),
-      enabled: form.enabled === '1',
-      created_by: user.email
+    upsertRedirect({
+      id, kind: 'cname', host, name, destination, slug,
+      status_code, password, enabled, created_by: user.email
     })
 
     if (wasPending) {
@@ -374,13 +436,71 @@ async function handleDashboard(req, res, user) {
     const r = getRedirectById(Number(form.id))
     if (r) {
       deleteRedirect(r.id)
-      // if it was a pending host that never linked, keep the DM; otherwise edit it
-      const pending = getPendingHost(r.host)
-      if (pending?.slack_ts) await editDmRemoved(pending.slack_ts, r.host)
-      removePendingHost(r.host)
-      logToChannel(`🗑️ CNAME removed: ${r.host} (by ${user.email}) · ${ukTime()}`)
+      if (r.kind === 'short') {
+        logToChannel(`🗑️ short link removed: navaratne.uk/${r.slug} (by ${user.email}) · ${ukTime()}`)
+      } else {
+        // if it was a pending host that never linked, keep the DM; otherwise edit it
+        const pending = getPendingHost(r.host)
+        if (pending?.slack_ts) await editDmRemoved(pending.slack_ts, r.host)
+        removePendingHost(r.host)
+        logToChannel(`🗑️ CNAME removed: ${r.host} (by ${user.email}) · ${ukTime()}`)
+      }
     }
     return redirect(res, '/?notice=Redirect+deleted')
+  }
+
+  // --- search: look for CNAME records pointing at link.navaratne.uk ---
+  if (path === '/search' && method === 'POST') {
+    if (!csrfOk(req)) return send(res, 403, errorPage(403, 'Bad request'))
+    if (!can(user, 'redirects')) return send(res, 403, errorPage(403, 'Not allowed'))
+    const { found, source } = await discoverCnames()
+    const knownHosts = new Set(listRedirects().filter((r) => r.kind === 'cname').map((r) => r.host))
+    let added = 0
+    let alreadyKnown = 0
+    for (const host of found) {
+      if (knownHosts.has(host) || getPendingHost(host)) {
+        alreadyKnown++ // already set up, or already waiting for setup
+        continue
+      }
+      insertPendingHost(host)
+      const ts = await dmNewCname(host)
+      if (ts) setPendingSlackTs(host, ts)
+      added++
+      logToChannel(`🔍 found a new CNAME: ${host} → link.navaratne.uk (by ${user.email}) · ${ukTime()}`)
+    }
+    logToChannel(`🔎 CNAME search by ${user.email}: ${found.length} found (${alreadyKnown} already known, ${added} new) · source: ${source} · ${ukTime()}`)
+    const notice = !found.length
+      ? 'No CNAME records pointing at link.navaratne.uk yet.'
+      : added
+        ? `Found ${found.length} CNAME${found.length === 1 ? '' : 's'} — ${added} new, waiting on setup.`
+        : `Found ${found.length} CNAME${found.length === 1 ? '' : 's'}, all already known.`
+    return redirect(res, `/?searched=1&found=${found.length}&added=${added}&source=${encodeURIComponent(source)}&notice=${encodeURIComponent(notice)}`)
+  }
+
+  // --- check one exact hostname the user typed ---
+  if (path === '/check' && method === 'POST') {
+    if (!csrfOk(req)) return send(res, 403, errorPage(403, 'Bad request'))
+    if (!can(user, 'redirects')) return send(res, 403, errorPage(403, 'Not allowed'))
+    const form = parseForm(await readBody(req))
+    const raw = String(form.host || '').trim()
+    const result = await checkHost(raw)
+    let state
+    if (!result.valid) {
+      state = 'invalid'
+    } else if (!result.points) {
+      state = 'nopoint'
+    } else if (getRedirectByHost(result.host)) {
+      state = 'linked'
+    } else if (getPendingHost(result.host)) {
+      state = 'pending'
+    } else {
+      insertPendingHost(result.host)
+      const ts = await dmNewCname(result.host)
+      if (ts) setPendingSlackTs(result.host, ts)
+      logToChannel(`🔍 CNAME check found a new one: ${result.host} → link.navaratne.uk (by ${user.email}) · ${ukTime()}`)
+      state = 'added'
+    }
+    return redirect(res, `/?checked=1&checkHost=${encodeURIComponent(result.host || raw)}&state=${state}`)
   }
 
   // --- analytics ---
@@ -388,13 +508,17 @@ async function handleDashboard(req, res, user) {
     if (!can(user, 'analytics')) return send(res, 403, errorPage(403, 'Not allowed'))
     const ref = url.searchParams.get('ref')
     if (!ref) {
-      // index: gather every ref we've tracked
+      // index: every ref we've tracked, keyed off the actual redirects table
       const seen = new Map()
-      const rows30 = listRedirects().map((r) => ({ ref: r.host, kind: 'redirect' }))
-      for (const r of listRedirects()) rows30.push({ ref: r.slug || r.host, kind: 'redirect' })
-      // shorts refs come from the settings
-      for (const key of Object.keys(shortsConfig())) rows30.push({ ref: `/${key}`, kind: 'short' })
-      for (const row of rows30) {
+      const rows = []
+      for (const r of listRedirects()) {
+        if (r.kind === 'short') rows.push({ ref: `/${r.slug}`, kind: 'short', label: `navaratne.uk/${r.slug}` })
+        else {
+          rows.push({ ref: r.host, kind: 'redirect', label: r.host })
+          if (r.slug) rows.push({ ref: `/${r.slug}`, kind: 'redirect', label: `link.navaratne.uk/${r.slug}` })
+        }
+      }
+      for (const row of rows) {
         const id = `${row.ref}|${row.kind}`
         if (seen.has(id)) continue
         const st = refStats(row.ref, row.kind)
@@ -418,24 +542,9 @@ async function handleDashboard(req, res, user) {
   if (path === '/settings' && method === 'POST') {
     if (!csrfOk(req)) return send(res, 403, errorPage(403, 'Bad request'))
     if (!can(user, 'settings')) return send(res, 403, errorPage(403, 'Not allowed'))
-    const form = parseForm(await readBody(req))
-    const gh = String(form.gh_username || '').trim().replace(/^@/, '')
-    if (!/^[A-Za-z0-9-]+$/.test(gh)) {
-      return redirect(res, '/settings?error=' + encodeURIComponent('Invalid GitHub username.'))
-    }
-    const urlFields = ['ig_url', 'fb_url', 'slack_url', 'linkedin_url']
-    for (const f of urlFields) {
-      if (form[f] && !validUrl(form[f])) {
-        return redirect(res, '/settings?error=' + encodeURIComponent(`${f} must be a full URL.`))
-      }
-    }
-    setSetting('gh_username', gh)
-    for (const f of urlFields) setSetting(f, String(form[f] || ''))
-    const shorts = ['gh', 'ig', 'fb', 'slack', 'linkedin', 'lkd']
-      .filter((k) => form[`short_${k}`] === '1')
-    setSetting('shorts_enabled', shorts.join(','))
-    logToChannel(`⚙️ settings updated by ${user.email} · shorts: ${shorts.join(', ') || 'none'} · ${ukTime()}`)
-    return redirect(res, '/settings?notice=' + encodeURIComponent('Settings saved — live in under 5 minutes.'))
+    // settings page is read-only now — shorts live in the redirects list
+    logToChannel(`⚙️ settings viewed by ${user.email} · ${ukTime()}`)
+    return redirect(res, '/settings?notice=' + encodeURIComponent('Settings are read-only now — manage short links from the redirects list.'))
   }
 
   // --- people ---

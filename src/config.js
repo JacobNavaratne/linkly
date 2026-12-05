@@ -49,6 +49,13 @@ export const config = {
     jacobUserId: 'U0AEYDUCLKF'
   },
 
+  // Cloudflare zone (optional) — when set, "Search for new CNAME records"
+  // enumerates the zone authoritatively instead of guessing via public DNS
+  cloudflare: {
+    apiToken: process.env.CF_API_TOKEN || '',
+    zoneId: process.env.CF_ZONE_ID || ''
+  },
+
   // where unconfigured CNAMEs eventually land if the visitor skips the wait
   fallbackUrl: process.env.FALLBACK_URL || 'https://jacob.navaratne.uk',
 

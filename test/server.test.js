@@ -58,7 +58,9 @@ before(async () => {
       COOKIE_SECURE: 'false',
       SESSION_SECRET: 'test-secret',
       HCA_CLIENT_SECRET: 'test-hca-secret',
-      SLACK_BOT_TOKEN: ''
+      SLACK_BOT_TOKEN: '',
+      LINKLY_DISCOVERY: 'off',
+      LINKLY_TEST_POINTS: 'forced.example.com'
     },
     stdio: ['ignore', 'pipe', 'pipe']
   })
@@ -136,8 +138,8 @@ test('api/shorts returns config with CORS', async () => {
   assert.equal(r.headers.get('access-control-allow-origin'), '*')
   const body = await r.json()
   assert.ok(body.gh, 'gh short present')
-  assert.equal(body.gh.user, 'JacobNavaratne')
   assert.equal(body.gh.url, 'https://github.com/JacobNavaratne')
+  assert.equal(body.gh.user, undefined, 'no user field any more (gh is generic)')
 })
 
 test('api/track records an event and returns a gif', async () => {
@@ -246,4 +248,107 @@ test('slug redirect on dashboard host', async () => {
   r = await raw({ path: '/linklyrepo' })
   assert.equal(r.status, 302)
   assert.equal(r.headers.location, 'https://github.com/JacobNavaratne/linkly')
+})
+
+test('short link lifecycle: create → list → api → delete', async () => {
+  const auth = {
+    'Content-Type': 'application/x-www-form-urlencoded',
+    Cookie: SESSION_COOKIE
+  }
+  // create a brand-new short (no host, kind=short)
+  let r = await raw({
+    path: '/setup', method: 'POST', headers: auth,
+    body: 'kind=short&slug=testshort&destination=https%3A%2F%2Fexample.com%2Ftarget&name=Test+Short&enabled=1'
+  })
+  assert.equal(r.status, 302)
+  assert.match(r.headers.location, /notice=/)
+
+  // it shows up in the list as a navaratne.uk short, not a CNAME
+  r = await raw({ path: '/', headers: { Cookie: SESSION_COOKIE } })
+  assert.match(r.text, /navaratne\.uk\/testshort/)
+  assert.match(r.text, /badge blue">Short</)
+
+  // /api/shorts serves it
+  r = await fetch(`${BASE}/api/shorts`)
+  const body = await r.json()
+  assert.equal(body.testshort?.url, 'https://example.com/target')
+
+  // duplicate slug is refused
+  r = await raw({
+    path: '/setup', method: 'POST', headers: auth,
+    body: 'kind=short&slug=testshort&destination=https%3A%2F%2Fexample.com%2Fother&enabled=1'
+  })
+  assert.equal(r.status, 302)
+  assert.match(r.headers.location, /error=/)
+
+  // missing slug is refused
+  r = await raw({
+    path: '/setup', method: 'POST', headers: auth,
+    body: 'kind=short&destination=https%3A%2F%2Fexample.com%2Fother&enabled=1'
+  })
+  assert.equal(r.status, 302)
+  assert.match(r.headers.location, /error=/)
+
+  // delete it
+  const db = new DatabaseSync('./test-db.sqlite')
+  const row = db.prepare("SELECT id FROM redirects WHERE kind='short' AND slug='testshort'").get()
+  db.close()
+  assert.ok(row, 'short row exists in the db')
+  r = await raw({ path: '/delete', method: 'POST', headers: auth, body: `id=${row.id}` })
+  assert.equal(r.status, 302)
+
+  // gone from the api
+  r = await fetch(`${BASE}/api/shorts`)
+  const after = await r.json()
+  assert.equal(after.testshort, undefined)
+})
+
+test('/search runs and reports (discovery off in tests)', async () => {
+  const r = await raw({
+    path: '/search', method: 'POST',
+    headers: { Cookie: SESSION_COOKIE }
+  })
+  assert.equal(r.status, 302)
+  assert.match(r.headers.location, /searched=1/)
+  assert.match(r.headers.location, /found=0/)
+
+  // the dashboard now offers the manual check (follow the redirect)
+  const page = await raw({ path: r.headers.location, headers: { Cookie: SESSION_COOKIE } })
+  assert.match(page.text, /Not the CNAME you wanted\?/)
+  assert.match(page.text, /action="\/check"/)
+})
+
+test('/check validates and reports states', async () => {
+  const auth = {
+    'Content-Type': 'application/x-www-form-urlencoded',
+    Cookie: SESSION_COOKIE
+  }
+  // nonsense input
+  let r = await raw({ path: '/check', method: 'POST', headers: auth, body: 'host=not+a+host' })
+  assert.equal(r.status, 302)
+  assert.match(r.headers.location, /state=invalid/)
+
+  // valid host that doesn't point here (discovery off → never points)
+  r = await raw({ path: '/check', method: 'POST', headers: auth, body: 'host=elsewhere.example.com' })
+  assert.equal(r.status, 302)
+  assert.match(r.headers.location, /state=nopoint/)
+
+  // a host forced to "point here" gets added as pending
+  r = await raw({ path: '/check', method: 'POST', headers: auth, body: 'host=forced.example.com' })
+  assert.equal(r.status, 302)
+  assert.match(r.headers.location, /state=added/)
+  const db = new DatabaseSync('./test-db.sqlite')
+  const pending = db.prepare("SELECT host FROM pending_hosts WHERE host='forced.example.com'").get()
+  db.close()
+  assert.ok(pending, 'pending row created by the check')
+
+  // the "found it" banner renders on the dashboard (follow the redirect)
+  const page = await raw({ path: r.headers.location, headers: { Cookie: SESSION_COOKIE } })
+  assert.match(page.text, /setup DM is on its way/)
+
+  // checking it again says it's already waiting
+  r = await raw({ path: '/check', method: 'POST', headers: auth, body: 'host=forced.example.com' })
+  assert.match(r.headers.location, /state=pending/)
+  const again = await raw({ path: r.headers.location, headers: { Cookie: SESSION_COOKIE } })
+  assert.match(again.text, /already waiting for setup/)
 })

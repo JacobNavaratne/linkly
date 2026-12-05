@@ -28,10 +28,11 @@ db.exec(`
 
   CREATE TABLE IF NOT EXISTS redirects (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    host TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL DEFAULT 'cname',     -- 'cname' = a Host-header redirect, 'short' = navaratne.uk/<slug>
+    host TEXT NOT NULL DEFAULT '',          -- cname hostname (empty for shorts); unique among cnames
     name TEXT NOT NULL DEFAULT '',
     destination TEXT NOT NULL,
-    slug TEXT NOT NULL DEFAULT '',          -- optional path slug on link.navaratne.uk
+    slug TEXT NOT NULL DEFAULT '',          -- short key (shorts) or link.navaratne.uk path (cnames)
     status_code INTEGER NOT NULL DEFAULT 302,
     password TEXT NOT NULL DEFAULT '',      -- plain for now; gate is convenience not vault
     enabled INTEGER NOT NULL DEFAULT 1,
@@ -171,17 +172,48 @@ export function listRedirects() {
   return db.prepare('SELECT * FROM redirects ORDER BY created_at DESC').all()
 }
 
+export function listShorts() {
+  return db.prepare("SELECT * FROM redirects WHERE kind = 'short' ORDER BY slug").all()
+}
+
 export function getRedirectByHost(host) {
-  return db.prepare('SELECT * FROM redirects WHERE host = ?').get(host)
+  // cname redirects are keyed by Host header; shorts have no host
+  return db.prepare("SELECT * FROM redirects WHERE kind = 'cname' AND host = ?").get(host)
+}
+
+export function getShortBySlug(slug) {
+  return db.prepare("SELECT * FROM redirects WHERE kind = 'short' AND slug = ?").get(slug)
+}
+
+// link.navaratne.uk/<slug> slugs live on cname rows only (shorts are apex navaratne.uk)
+export function getCnameBySlug(slug) {
+  return db.prepare("SELECT * FROM redirects WHERE kind = 'cname' AND slug = ? AND slug != ''").get(slug)
 }
 
 export function getRedirectById(id) {
   return db.prepare('SELECT * FROM redirects WHERE id = ?').get(id)
 }
 
+export function slugTaken(slug, kind, excludeId = 0) {
+  if (!slug) return false
+  return !!db.prepare('SELECT id FROM redirects WHERE kind = ? AND slug = ? AND id != ?')
+    .get(kind, slug, excludeId)
+}
+
 export function upsertRedirect(r) {
   const now = new Date().toISOString()
-  const existing = getRedirectByHost(r.host)
+  const kind = r.kind === 'short' ? 'short' : 'cname'
+  // explicit id → update that row (edit flow, allows changing the slug/host)
+  if (r.id) {
+    db.prepare(
+      `UPDATE redirects SET kind = ?, host = ?, name = ?, destination = ?, slug = ?,
+       status_code = ?, password = ?, enabled = ?, updated_at = ? WHERE id = ?`
+    ).run(kind, r.host ?? '', r.name ?? '', r.destination, r.slug ?? '', r.status_code ?? 302,
+      r.password ?? '', r.enabled ? 1 : 0, now, r.id)
+    return getRedirectById(r.id)
+  }
+  // no id → upsert on the natural key (host for cnames, slug for shorts)
+  const existing = kind === 'short' ? getShortBySlug(r.slug) : getRedirectByHost(r.host)
   if (existing) {
     db.prepare(
       `UPDATE redirects SET name = ?, destination = ?, slug = ?, status_code = ?,
@@ -192,10 +224,10 @@ export function upsertRedirect(r) {
   }
   const info = db
     .prepare(
-      `INSERT INTO redirects (host, name, destination, slug, status_code, password, enabled, created_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO redirects (kind, host, name, destination, slug, status_code, password, enabled, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
-    .run(r.host, r.name || '', r.destination, r.slug || '', r.status_code ?? 302, r.password || '',
+    .run(kind, r.host ?? '', r.name || '', r.destination, r.slug || '', r.status_code ?? 302, r.password || '',
       r.enabled ? 1 : 0, r.created_by || '', now, now)
   return getRedirectById(Number(info.lastInsertRowid))
 }
@@ -269,5 +301,75 @@ export function overviewStats() {
     .get(since)
   return { last30: row.c }
 }
+
+// ---- migrations (run once, at load) ----
+
+// Rebuild redirects to add `kind` on databases created before it existed.
+// Existing rows all become cnames; the partial unique indexes are created after.
+function migrateRedirectsKind() {
+  const cols = db.prepare('PRAGMA table_info(redirects)').all()
+  if (cols.some((c) => c.name === 'kind')) return
+  db.exec(`
+    ALTER TABLE redirects RENAME TO redirects_legacy;
+    CREATE TABLE redirects (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL DEFAULT 'cname',
+      host TEXT NOT NULL DEFAULT '',
+      name TEXT NOT NULL DEFAULT '',
+      destination TEXT NOT NULL,
+      slug TEXT NOT NULL DEFAULT '',
+      status_code INTEGER NOT NULL DEFAULT 302,
+      password TEXT NOT NULL DEFAULT '',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_by TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    INSERT INTO redirects (id, kind, host, name, destination, slug, status_code, password, enabled, created_by, created_at, updated_at)
+      SELECT id, 'cname', host, name, destination, slug, status_code, password, enabled, created_by, created_at, updated_at
+      FROM redirects_legacy;
+    DROP TABLE redirects_legacy;
+  `)
+}
+
+// Partial unique indexes: host unique among cnames, slug unique within each kind.
+// (The old inline `host UNIQUE` constraint is gone after the rebuild above.)
+function createRedirectIndexes() {
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS redirects_cname_host ON redirects(host) WHERE kind = 'cname' AND host != '';
+    CREATE UNIQUE INDEX IF NOT EXISTS redirects_short_slug ON redirects(slug) WHERE kind = 'short' AND slug != '';
+    CREATE UNIQUE INDEX IF NOT EXISTS redirects_cname_slug ON redirects(slug) WHERE kind = 'cname' AND slug != '';
+  `)
+}
+
+// One-time: turn the old settings-based navaratne.uk shorts into kind='short'
+// rows so they live in the main redirects list. Flagged via the settings table
+// so shorts deleted from the dashboard don't come back on the next reboot.
+function migrateSettingsShorts() {
+  if (getSetting('shorts_migrated') === '1') return
+  const s = getAllSettings()
+  const enabled = String(s.shorts_enabled || '').split(',').map((x) => x.trim()).filter(Boolean)
+  const targets = {
+    gh: s.gh_username ? `https://github.com/${s.gh_username}` : '',
+    ig: s.ig_url,
+    fb: s.fb_url,
+    slack: s.slack_url,
+    linkedin: s.linkedin_url,
+    lkd: s.linkedin_url
+  }
+  for (const key of enabled) {
+    const dest = targets[key]
+    if (!dest || getShortBySlug(key)) continue
+    upsertRedirect({
+      kind: 'short', host: '', slug: key, name: key, destination: dest,
+      status_code: 302, password: '', enabled: true, created_by: 'migration'
+    })
+  }
+  setSetting('shorts_migrated', '1')
+}
+
+migrateRedirectsKind()
+createRedirectIndexes()
+migrateSettingsShorts()
 
 export default db

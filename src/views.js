@@ -353,7 +353,7 @@ export function errorPage(status, title, detail = '') {
 
 // ---- dashboard pages ----
 
-export function redirectsPage({ user, pending, redirects, stats, notice, error, hosts }) {
+export function redirectsPage({ user, pending, redirects, stats, notice, error, search, check }) {
   const pendingCards = pending.length
     ? `<h2>Ready to connect <span class="badge yellow">${pending.length}</span></h2>
       <div class="grid">${pending.map((p) => `
@@ -365,30 +365,75 @@ export function redirectsPage({ user, pending, redirects, stats, notice, error, 
       </div>` : ''
 
   const rows = redirects.map((r) => {
-    const st = stats[r.host] || { total: 0 }
+    const st = stats[r.id] || { total: 0 }
     const status = r.enabled
       ? '<span class="badge green">Live</span>'
       : '<span class="badge red">Paused</span>'
+    const isShort = r.kind === 'short'
+    const label = isShort ? `navaratne.uk/${r.slug}` : r.host
+    const kindBadge = isShort
+      ? '<span class="badge blue">Short</span>'
+      : '<span class="badge green">CNAME</span>'
+    const statsRef = isShort ? `/${r.slug}` : r.host
+    const statsKind = isShort ? 'short' : 'redirect'
     return `<tr>
-      <td><strong>${esc(r.name || r.host)}</strong><br><span class="mono" style="color:var(--subtext0);font-size:12.5px">${esc(r.host)}</span></td>
+      <td><strong>${esc(r.name || label)}</strong><br><span class="mono" style="color:var(--subtext0);font-size:12.5px">${esc(label)}</span></td>
       <td class="dest">${esc(r.destination)}</td>
-      <td>${r.password ? '<span class="badge yellow">Password</span>' : ''} ${status}</td>
+      <td>${kindBadge} ${r.password ? '<span class="badge yellow">Password</span>' : ''} ${status}</td>
       <td style="text-align:right">${st.total}</td>
       <td style="text-align:right;white-space:nowrap">
-        <a class="btn sm" href="/setup?host=${encodeURIComponent(r.host)}">Edit</a>
-        <a class="btn sm" href="/analytics?ref=${encodeURIComponent(r.host)}">Stats</a>
+        <a class="btn sm" href="/setup?id=${r.id}">Edit</a>
+        <a class="btn sm" href="/analytics?ref=${encodeURIComponent(statsRef)}&kind=${statsKind}">Stats</a>
       </td>
     </tr>`
   }).join('')
 
+  // search card — the manual check only appears after a search has run
+  const searchCard = `
+    <div class="card">
+      <h3>Search for new CNAME records</h3>
+      <p class="hint">Scans your DNS for hostnames pointing at <span class="mono">link.navaratne.uk</span> and queues anything new for setup.</p>
+      <form method="post" action="/search">
+        <button class="btn primary" type="submit">Search for new CNAME records</button>
+      </form>
+      ${search?.ran ? `<p class="hint" style="margin-top:10px">Last search: ${search.found} found · ${search.added} new · source: ${esc(search.source)}</p>` : ''}
+    </div>`
+
+  const checkPanel = search?.ran || check?.ran ? `
+    <div class="card">
+      <h3>Not the CNAME you wanted?</h3>
+      <p class="hint">Type the exact hostname and we'll check it against DNS.</p>
+      <form method="post" action="/check" class="row" style="align-items:flex-end">
+        <div style="flex:1">
+          <input type="text" name="host" required placeholder="wishlist.jacob.navaratne.uk"
+            value="${esc(check?.host || '')}" pattern="[A-Za-z0-9.-]+" autocomplete="off">
+        </div>
+        <button class="btn primary" type="submit">Check this host</button>
+      </form>
+    </div>` : ''
+
+  const CHECK_BADGES = {
+    invalid: ['red', 'That does not look like a valid hostname.'],
+    nopoint: ['yellow', 'No CNAME pointing at link.navaratne.uk found for that host.'],
+    added: ['green', 'Found it! A setup DM is on its way — finish it there or set it up below.'],
+    pending: ['yellow', 'That host is already waiting for setup.'],
+    linked: ['green', 'That host is already set up as a redirect.']
+  }
+  const checkNotice = check?.ran && CHECK_BADGES[check.state]
+    ? `<div class="toast ${['red', 'yellow'].includes(CHECK_BADGES[check.state][0]) ? 'err' : ''}">${esc(CHECK_BADGES[check.state][1])}</div>`
+    : ''
+
   const body = `
     ${notice ? `<div class="toast">${esc(notice)}</div>` : ''}
     ${error ? `<div class="toast err">${esc(error)}</div>` : ''}
+    ${checkNotice}
     <div class="page-head">
       <h1>Redirects</h1>
       <a class="btn primary sm" href="/setup">+ New redirect</a>
     </div>
-    <p class="sub">Point any CNAME at <code>link.navaratne.uk</code> and it appears here automatically.</p>
+    <p class="sub">Point any CNAME at <code>link.navaratne.uk</code>, or make a <span class="mono">navaratne.uk/&lt;slug&gt;</span> short link — both live in this list.</p>
+    ${searchCard}
+    ${checkPanel}
     ${pendingCards}
     <h2>All redirects</h2>
     ${redirects.length ? `
@@ -400,42 +445,61 @@ export function redirectsPage({ user, pending, redirects, stats, notice, error, 
       </div>` : `
       <div class="empty">
         <strong>No redirects yet</strong>
-        CNAME a domain to <span class="mono">link.navaratne.uk</span>, visit it once, and it shows up here ready to connect.
-      </div>`}
-    ${hosts && hosts.length ? `
-      <h2>Your short links on navaratne.uk</h2>
-      <div class="card">
-        <p class="hint" style="margin-bottom:10px">Live now — customise the targets under <a href="/settings">Settings</a>.</p>
-        <div class="pill-list">${hosts.map((h) => `<span class="pill">${esc(h)}</span>`).join('')}</div>
-      </div>` : ''}`
+        CNAME a domain to <span class="mono">link.navaratne.uk</span>, visit it once, and it shows up here ready to connect — or hit <strong>+ New redirect</strong> for a <span class="mono">navaratne.uk/&lt;slug&gt;</span> short link.
+      </div>`}`
   return shell({ title: 'Redirects', body, user, active: 'redirects' })
 }
 
-export function setupPage({ user, host, redirect, error, isNew }) {
+export function setupPage({ user, host, redirect, error, isNew, kind = 'cname' }) {
   const r = redirect || {}
+  const isShort = kind === 'short'
+  const label = isShort ? `navaratne.uk/${r.slug || '…'}` : (host || 'your CNAME')
+
+  // kind tabs only when creating — a row's kind never changes
+  const kindTabs = isNew ? `
+    <p class="sub" style="margin-bottom:8px">
+      <a class="btn ${!isShort ? 'primary' : 'ghost'} sm" href="/setup?kind=cname${host ? `&host=${encodeURIComponent(host)}` : ''}${r.slug ? `&slug=${encodeURIComponent(r.slug)}` : ''}">CNAME redirect</a>
+      <a class="btn ${isShort ? 'primary' : 'ghost'} sm" href="/setup?kind=short${r.slug ? `&slug=${encodeURIComponent(r.slug)}` : ''}">navaratne.uk short link</a>
+    </p>` : `<p class="sub">${isShort ? 'Short link' : 'CNAME redirect'} · <span class="mono">${esc(label)}</span></p>`
+
+  const keyField = isShort
+    ? `<label for="slug">Short slug <span class="opt">(required — the part after navaratne.uk/)</span></label>
+       <input type="text" id="slug" name="slug" required placeholder="gh" value="${esc(r.slug || '')}"
+         pattern="[a-z0-9][a-z0-9-_]*" autocomplete="off">
+       <span class="desc" style="color:var(--overlay0);font-size:12.5px">Visitors land on <span class="mono">navaratne.uk/<span id="slug-preview">${esc(r.slug || '…')}</span></span>.</span>`
+    : `<input type="hidden" name="host" value="${esc(host)}">
+       <div class="row">
+         <div>
+           <label for="name">Name <span class="opt">(shown in the dashboard)</span></label>
+           <input type="text" id="name" name="name" placeholder="My cool link" value="${esc(r.name || '')}">
+         </div>
+         <div>
+           <label for="slug">Slug <span class="opt">(optional path on link.navaratne.uk)</span></label>
+           <input type="text" id="slug" name="slug" placeholder="cool" value="${esc(r.slug || '')}"
+             pattern="[a-z0-9][a-z0-9-_]*" autocomplete="off">
+         </div>
+       </div>`
+
+  const nameField = isShort
+    ? `<label for="name">Name <span class="opt">(shown in the dashboard)</span></label>
+       <input type="text" id="name" name="name" placeholder="My cool link" value="${esc(r.name || '')}">`
+    : ''
+
   const body = `
     <div class="page-head"><h1>${isNew ? 'New redirect' : 'Edit redirect'}</h1></div>
-    <p class="sub">Configure where <span class="mono">${esc(host || 'your CNAME')}</span> sends visitors.</p>
+    ${kindTabs}
     ${error ? `<div class="toast err">${esc(error)}</div>` : ''}
     <form method="post" action="/setup">
-      <input type="hidden" name="host" value="${esc(host)}">
+      <input type="hidden" name="id" value="${r.id || ''}">
+      <input type="hidden" name="kind" value="${isShort ? 'short' : 'cname'}">
       <div class="card">
         <h3>Destination</h3>
         <p class="hint">Where visitors land. Must be a full http(s) URL.</p>
         <label for="destination">Forward to</label>
         <input type="url" id="destination" name="destination" required placeholder="https://jacob.navaratne.uk"
           value="${esc(r.destination || '')}">
-        <div class="row">
-          <div>
-            <label for="name">Name <span class="opt">(shown in the dashboard)</span></label>
-            <input type="text" id="name" name="name" placeholder="My cool link" value="${esc(r.name || '')}">
-          </div>
-          <div>
-            <label for="slug">Slug <span class="opt">(optional path on link.navaratne.uk)</span></label>
-            <input type="text" id="slug" name="slug" placeholder="cool" value="${esc(r.slug || '')}"
-              pattern="[a-z0-9-_]*">
-          </div>
-        </div>
+        ${nameField}
+        ${keyField}
 
         <details class="adv">
           <summary>Advanced options</summary>
@@ -462,9 +526,19 @@ export function setupPage({ user, host, redirect, error, isNew }) {
       </div>
     </form>
     ${!isNew && r.id ? `
-      <form id="delete-form" method="post" action="/delete" onsubmit="return confirm('Delete ${esc(host)}?')">
+      <form id="delete-form" method="post" action="/delete" onsubmit="return confirm('Delete ${esc(label)}?')">
         <input type="hidden" name="id" value="${r.id}">
-      </form>` : ''}`
+      </form>` : ''}
+    ${isShort ? `<script>
+      // live preview of the short URL as the slug is typed
+      (function () {
+        var input = document.getElementById('slug');
+        var out = document.getElementById('slug-preview');
+        if (input && out) input.addEventListener('input', function () {
+          out.textContent = input.value || '…';
+        });
+      })();
+    </script>` : ''}`
   return shell({ title: isNew ? 'New redirect' : 'Edit', body, user, active: 'redirects' })
 }
 
@@ -522,7 +596,7 @@ export function analyticsIndexPage({ user, rows }) {
           <thead><tr><th>Ref</th><th>Type</th><th style="text-align:right">Hits (30d)</th><th></th></tr></thead>
           <tbody>${rows.map((r) => `
             <tr>
-              <td><span class="mono">${esc(r.ref)}</span></td>
+              <td><span class="mono">${esc(r.label || r.ref)}</span></td>
               <td><span class="badge ${r.kind === 'short' ? 'blue' : 'green'}">${esc(r.kind)}</span></td>
               <td style="text-align:right">${r.total}</td>
               <td style="text-align:right"><a class="btn sm" href="/analytics?ref=${encodeURIComponent(r.ref)}&kind=${encodeURIComponent(r.kind)}">Open</a></td>
@@ -534,66 +608,24 @@ export function analyticsIndexPage({ user, rows }) {
 }
 
 export function settingsPage({ user, settings, notice, error }) {
-  const enabled = new Set(settings.shorts_enabled.split(',').map((s) => s.trim()).filter(Boolean))
-  const shortKeys = [
-    ['gh', '/gh & /gh/*', 'GitHub — /gh opens your profile, /gh/linkly opens github.com/&lt;user&gt;/linkly'],
-    ['ig', '/ig', 'Instagram'],
-    ['fb', '/fb', 'Facebook'],
-    ['slack', '/slack', 'Slack'],
-    ['linkedin', '/linkedin & /lkd', 'LinkedIn']
-  ]
   const body = `
     <div class="page-head"><h1>Settings</h1></div>
-    <p class="sub">navaratne.uk short-link targets. Changes go live instantly (5-minute client cache).</p>
+    <p class="sub">Service info. Short links are managed from the <a href="/">redirects list</a>.</p>
     ${notice ? `<div class="toast">${esc(notice)}</div>` : ''}
     ${error ? `<div class="toast err">${esc(error)}</div>` : ''}
-    <form method="post" action="/settings">
-      <div class="card">
-        <h3>Short link targets</h3>
-        <p class="hand hint">Every field is a full URL. The <span class="mono">/gh</span> username is just the GitHub handle.</p>
-        <label for="gh_username">GitHub username <span class="opt">(for /gh and /gh/*)</span></label>
-        <input type="text" id="gh_username" name="gh_username" value="${esc(settings.gh_username)}" placeholder="JacobNavaratne">
-        <div class="row">
-          <div>
-            <label for="ig_url">Instagram <span class="opt">(/ig)</span></label>
-            <input type="url" id="ig_url" name="ig_url" value="${esc(settings.ig_url)}">
-          </div>
-          <div>
-            <label for="fb_url">Facebook <span class="opt">(/fb)</span></label>
-            <input type="url" id="fb_url" name="fb_url" value="${esc(settings.fb_url)}">
-          </div>
-        </div>
-        <div class="row">
-          <div>
-            <label for="slack_url">Slack <span class="opt">(/slack)</span></label>
-            <input type="url" id="slack_url" name="slack_url" value="${esc(settings.slack_url)}">
-          </div>
-          <div>
-            <label for="linkedin_url">LinkedIn <span class="opt">(/linkedin, /lkd)</span></label>
-            <input type="url" id="linkedin_url" name="linkedin_url" value="${esc(settings.linkedin_url)}">
-          </div>
-        </div>
-        <label>Which shorts are live</label>
-        <div class="pill-list" style="margin-top:6px">
-          ${shortKeys.map(([key, label]) => `
-            <label class="check" style="margin:0">
-              <input type="checkbox" name="short_${key}" value="1" ${enabled.has(key) ? 'checked' : ''}>
-              <span class="mono">${esc(label.split(' ')[0])}</span>
-            </label>`).join('')}
-        </div>
-      </div>
-      <div class="card">
-        <h3>Linkly</h3>
-        <p class="hint">Service info.</p>
-        <table>
-          <tr><td>Dashboard</td><td class="dest">${esc(config.publicUrl)}</td></tr>
-          <tr><td>CNAME target</td><td class="dest">link.navaratne.uk</td></tr>
-          <tr><td>Log channel</td><td class="dest">${esc(config.slack.logChannel)}</td></tr>
-          <tr><td>Fallback</td><td class="dest">${esc(config.fallbackUrl)}</td></tr>
-        </table>
-      </div>
-      <div class="actions"><button class="btn primary" type="submit">Save settings</button></div>
-    </form>`
+    <div class="card">
+      <h3>Linkly</h3>
+      <table>
+        <tr><td>Dashboard</td><td class="dest">${esc(config.publicUrl)}</td></tr>
+        <tr><td>CNAME target</td><td class="dest">link.navaratne.uk</td></tr>
+        <tr><td>Log channel</td><td class="dest">${esc(config.slack.logChannel)}</td></tr>
+        <tr><td>Fallback</td><td class="dest">${esc(config.fallbackUrl)}</td></tr>
+      </table>
+    </div>
+    <div class="card">
+      <h3>Short links</h3>
+      <p class="hint"><span class="mono">navaratne.uk/&lt;slug&gt;</span> links are rows in the <a href="/">redirects list</a> now — create or edit them with <strong>+ New redirect</strong>.</p>
+    </div>`
   return shell({ title: 'Settings', body, user, active: 'settings' })
 }
 
