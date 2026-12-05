@@ -1,0 +1,665 @@
+// views — server-rendered HTML, Catppuccin Frappe dark only
+// no generated assets: one stylesheet, hand-written inline SVG icons
+
+import { esc, ukTime } from './util.js'
+import { config } from './config.js'
+import { can, isSuperAdmin } from './auth.js'
+
+const FRAPPE = `
+:root {
+  --base: #303446; --mantle: #292c3c; --crust: #232634;
+  --surface0: #45475a; --surface1: #585b70; --surface2: #6c7086;
+  --overlay0: #7f849c; --overlay1: #9399b2; --overlay2: #a5adce;
+  --subtext0: #a5adce; --subtext1: #b5bfe2; --text: #c6d0f5;
+  --blue: #8caaee; --lavender: #babbf1; --mauve: #ca9ee6;
+  --red: #e78284; --maroon: #ea999c; --peach: #ef9f76;
+  --yellow: #e5c890; --green: #a6d189; --teal: #81c8be; --sky: #99d1db;
+  --radius: 10px;
+  --font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+html { color-scheme: dark; }
+body {
+  margin: 0; background: var(--base); color: var(--text); font-family: var(--font);
+  font-size: 15px; line-height: 1.55; -webkit-font-smoothing: antialiased;
+}
+a { color: var(--blue); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code, .mono { font-family: var(--mono); font-size: 0.92em; }
+
+.topbar {
+  background: var(--mantle); border-bottom: 1px solid var(--surface0);
+  padding: 0 20px; height: 54px; display: flex; align-items: center; gap: 18px;
+  position: sticky; top: 0; z-index: 10;
+}
+.brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 16px; color: var(--text); }
+.brand svg { display: block; }
+.topbar nav { display: flex; gap: 4px; margin-left: 8px; }
+.topbar nav a {
+  color: var(--subtext1); padding: 6px 11px; border-radius: 7px; font-size: 14px; font-weight: 500;
+}
+.topbar nav a:hover { background: var(--surface0); text-decoration: none; color: var(--text); }
+.topbar nav a.active { background: var(--surface0); color: var(--text); }
+.userchip { margin-left: auto; display: flex; align-items: center; gap: 10px; font-size: 13.5px; color: var(--subtext0); }
+.userchip .who { color: var(--text); font-weight: 600; }
+.badge {
+  font-size: 11px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase;
+  padding: 2px 7px; border-radius: 999px; background: color-mix(in srgb, var(--mauve) 22%, transparent);
+  color: var(--lavender); border: 1px solid color-mix(in srgb, var(--mauve) 45%, transparent);
+}
+.badge.green { background: color-mix(in srgb, var(--green) 18%, transparent); color: var(--green); border-color: color-mix(in srgb, var(--green) 45%, transparent); }
+.badge.red { background: color-mix(in srgb, var(--red) 18%, transparent); color: var(--red); border-color: color-mix(in srgb, var(--red) 45%, transparent); }
+.badge.yellow { background: color-mix(in srgb, var(--yellow) 16%, transparent); color: var(--yellow); border-color: color-mix(in srgb, var(--yellow) 42%, transparent); }
+.badge.blue { background: color-mix(in srgb, var(--blue) 18%, transparent); color: var(--blue); border-color: color-mix(in srgb, var(--blue) 45%, transparent); }
+
+main { max-width: 1040px; margin: 0 auto; padding: 28px 20px 64px; }
+.page-head { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; margin-bottom: 6px; }
+h1 { font-size: 24px; margin: 0; letter-spacing: -0.01em; }
+h2 { font-size: 17px; margin: 30px 0 12px; }
+.sub { color: var(--subtext0); margin: 0 0 22px; font-size: 14px; }
+
+.card {
+  background: var(--mantle); border: 1px solid var(--surface0); border-radius: var(--radius);
+  padding: 18px 20px; margin-bottom: 16px;
+}
+.card h3 { margin: 0 0 4px; font-size: 15.5px; }
+.card .hint { color: var(--subtext0); font-size: 13.5px; margin: 0 0 14px; }
+
+.grid { display: grid; gap: 14px; }
+.grid.two { grid-template-columns: 1fr 1fr; }
+@media (max-width: 760px) { .grid.two { grid-template-columns: 1fr; } }
+
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+th {
+  text-align: left; color: var(--subtext0); font-weight: 600; font-size: 12px;
+  text-transform: uppercase; letter-spacing: 0.05em; padding: 8px 10px;
+  border-bottom: 1px solid var(--surface0);
+}
+td { padding: 11px 10px; border-bottom: 1px solid var(--surface0); vertical-align: middle; }
+tr:last-child td { border-bottom: none; }
+td.dest { font-family: var(--mono); font-size: 12.5px; color: var(--subtext1); word-break: break-all; }
+.empty {
+  text-align: center; padding: 40px 16px; color: var(--subtext0);
+  background: var(--mantle); border: 1px dashed var(--surface1); border-radius: var(--radius);
+}
+.empty strong { color: var(--text); display: block; font-size: 15.5px; margin-bottom: 4px; }
+
+.btn {
+  display: inline-flex; align-items: center; gap: 7px; font: inherit; font-size: 14px; font-weight: 600;
+  padding: 8px 15px; border-radius: 8px; cursor: pointer; border: 1px solid var(--surface1);
+  background: var(--surface0); color: var(--text); text-decoration: none;
+}
+.btn:hover { background: var(--surface1); text-decoration: none; }
+.btn.primary { background: var(--blue); border-color: var(--blue); color: var(--base); }
+.btn.primary:hover { background: var(--lavender); border-color: var(--lavender); }
+.btn.danger { background: transparent; border-color: color-mix(in srgb, var(--red) 55%, transparent); color: var(--red); }
+.btn.danger:hover { background: color-mix(in srgb, var(--red) 14%, transparent); }
+.btn.sm { padding: 5px 11px; font-size: 13px; border-radius: 7px; }
+.btn.ghost { background: transparent; }
+
+label { display: block; font-size: 13px; font-weight: 600; color: var(--subtext1); margin: 14px 0 5px; }
+label .opt { color: var(--overlay0); font-weight: 400; }
+input[type=text], input[type=url], input[type=password], input[type=email], select {
+  width: 100%; font: inherit; font-size: 14.5px; padding: 9px 12px; border-radius: 8px;
+  background: var(--base); border: 1px solid var(--surface1); color: var(--text);
+}
+input:focus, select:focus { outline: none; border-color: var(--blue); box-shadow: 0 0 0 3px color-mix(in srgb, var(--blue) 25%, transparent); }
+input::placeholder { color: var(--overlay0); }
+.row { display: flex; gap: 12px; }
+.row > * { flex: 1; }
+.actions { display: flex; gap: 10px; margin-top: 20px; align-items: center; }
+.check { display: flex; gap: 9px; align-items: flex-start; margin-top: 12px; font-size: 14px; color: var(--subtext1); }
+.check input { margin-top: 3px; accent-color: var(--blue); }
+.check .desc { display: block; color: var(--overlay0); font-size: 12.5px; }
+
+details.adv { border-top: 1px solid var(--surface0); margin-top: 18px; padding-top: 6px; }
+details.adv summary {
+  cursor: pointer; font-weight: 600; font-size: 14px; color: var(--subtext1);
+  padding: 8px 0; list-style: none; display: flex; align-items: center; gap: 7px;
+}
+details.adv summary::-webkit-details-marker { display: none; }
+details.adv summary::before { content: "▸"; color: var(--overlay0); }
+details.adv[open] summary::before { content: "▾"; }
+
+.toast {
+  background: color-mix(in srgb, var(--green) 14%, var(--mantle));
+  border: 1px solid color-mix(in srgb, var(--green) 45%, transparent); color: var(--green);
+  padding: 11px 15px; border-radius: 8px; margin-bottom: 16px; font-size: 14px; font-weight: 600;
+}
+.toast.err {
+  background: color-mix(in srgb, var(--red) 13%, var(--mantle));
+  border-color: color-mix(in srgb, var(--red) 45%, transparent); color: var(--red);
+}
+
+.stat-row { display: flex; gap: 14px; flex-wrap: wrap; margin-bottom: 18px; }
+.stat {
+  background: var(--mantle); border: 1px solid var(--surface0); border-radius: var(--radius);
+  padding: 14px 18px; min-width: 150px; flex: 1;
+}
+.stat .n { font-size: 26px; font-weight: 700; letter-spacing: -0.02em; }
+.stat .l { color: var(--subtext0); font-size: 12.5px; text-transform: uppercase; letter-spacing: 0.05em; font-weight: 600; }
+
+.chart { display: flex; align-items: flex-end; gap: 3px; height: 110px; padding-top: 8px; }
+.chart .bar { flex: 1; background: var(--blue); border-radius: 3px 3px 0 0; min-height: 2px; opacity: 0.85; position: relative; }
+.chart .bar:hover { opacity: 1; background: var(--lavender); }
+.chart .bar span {
+  display: none; position: absolute; bottom: calc(100% + 5px); left: 50%; transform: translateX(-50%);
+  background: var(--crust); border: 1px solid var(--surface1); color: var(--text);
+  font-size: 11.5px; padding: 3px 7px; border-radius: 5px; white-space: nowrap; z-index: 5;
+}
+.chart .bar:hover span { display: block; }
+.chart-x { display: flex; justify-content: space-between; color: var(--overlay0); font-size: 11.5px; margin-top: 6px; }
+
+.pill-list { display: flex; flex-wrap: wrap; gap: 8px; }
+.pill {
+  font-family: var(--mono); font-size: 13px; background: var(--base);
+  border: 1px solid var(--surface1); padding: 5px 11px; border-radius: 999px; color: var(--subtext1);
+}
+
+.center { display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 24px; }
+.authbox { width: 100%; max-width: 400px; background: var(--mantle); border: 1px solid var(--surface0); border-radius: 14px; padding: 34px 30px; text-align: center; }
+.authbox .logo { margin-bottom: 14px; }
+.authbox h1 { font-size: 21px; margin-bottom: 6px; }
+.authbox p { color: var(--subtext0); font-size: 14px; margin: 0 0 22px; }
+.authbox .btn { width: 100%; justify-content: center; padding: 11px; font-size: 15px; }
+.foot { color: var(--overlay0); font-size: 12.5px; margin-top: 20px; }
+
+/* fallback / gate pages (public, themed) */
+.stage { text-align: center; max-width: 460px; }
+.stage .ico { margin-bottom: 18px; }
+.stage h1 { font-size: 23px; margin-bottom: 8px; }
+.stage p { color: var(--subtext0); font-size: 14.5px; }
+.stage .mono-host {
+  font-family: var(--mono); background: var(--base); border: 1px solid var(--surface1);
+  padding: 8px 14px; border-radius: 8px; display: inline-block; margin: 12px 0; color: var(--lavender);
+  word-break: break-all;
+}
+.countdown { color: var(--overlay1); font-size: 13.5px; margin-top: 16px; }
+.gate form { text-align: left; margin-top: 18px; }
+`
+
+const brandSvg = `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+  <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" stroke="#8caaee" stroke-width="2.2" stroke-linecap="round"/>
+  <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" stroke="#ca9ee6" stroke-width="2.2" stroke-linecap="round"/>
+</svg>`
+
+const xSvg = `<svg width="46" height="46" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+  <circle cx="12" cy="12" r="9" stroke="#e78284" stroke-width="2"/>
+  <path d="M15 9l-6 6M9 9l6 6" stroke="#e78284" stroke-width="2" stroke-linecap="round"/>
+</svg>`
+
+const lockSvg = `<svg width="42" height="42" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+  <rect x="4" y="10" width="16" height="10" rx="2" stroke="#e5c890" stroke-width="2"/>
+  <path d="M8 10V7a4 4 0 0 1 8 0v3" stroke="#e5c890" stroke-width="2" stroke-linecap="round"/>
+</svg>`
+
+const linkSvg = `<svg width="42" height="42" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+  <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" stroke="#8caaee" stroke-width="2" stroke-linecap="round"/>
+  <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" stroke="#ca9ee6" stroke-width="2" stroke-linecap="round"/>
+</svg>`
+
+function shell({ title, body, user, active }) {
+  const nav = []
+  if (user) {
+    if (can(user, 'redirects')) nav.push(['/', 'Redirects', 'redirects'])
+    if (can(user, 'analytics')) nav.push(['/analytics', 'Analytics', 'analytics'])
+    if (can(user, 'settings')) nav.push(['/settings', 'Settings', 'settings'])
+    if (can(user, 'people')) nav.push(['/people', 'People', 'people'])
+  }
+  const navHtml = nav.map(([href, label, key]) =>
+    `<a href="${href}" class="${active === key ? 'active' : ''}">${label}</a>`).join('')
+  const who = user
+    ? `<span class="who">${esc(user.name || user.email)}</span>
+       ${isSuperAdmin(user.email) ? '<span class="badge">Super admin</span>' : ''}
+       <form method="post" action="/logout" style="margin:0"><button class="btn sm ghost" type="submit">Sign out</button></form>`
+    : `<a class="btn sm" href="/login">Sign in</a>`
+  return `<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${esc(title)} · Linkly</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71' stroke='%238caaee' stroke-width='2.2' fill='none' stroke-linecap='round'/%3E%3Cpath d='M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71' stroke='%23ca9ee6' stroke-width='2.2' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>${FRAPPE}</style>
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="/">${brandSvg} Linkly</a>
+  <nav>${navHtml}</nav>
+  <div class="userchip">${who}</div>
+</header>
+<main>${body}</main>
+</body>
+</html>`
+}
+
+// ---- public pages ----
+
+export function loginPage() {
+  return `<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in · Linkly</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71' stroke='%238caaee' stroke-width='2.2' fill='none' stroke-linecap='round'/%3E%3Cpath d='M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71' stroke='%23ca9ee6' stroke-width='2.2' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>${FRAPPE}</style>
+</head>
+<body>
+<div class="center">
+  <div class="authbox">
+    <div class="logo">${brandSvg.replace('width="22" height="22"', 'width="40" height="40"')}</div>
+    <h1>Linkly</h1>
+    <p>CNAME-powered redirects and short links for navaratne.uk.</p>
+    <a class="btn primary" href="/login">Continue with Hack Club</a>
+    <div class="foot">Only invited addresses can sign in.</div>
+  </div>
+</div>
+</body>
+</html>`
+}
+
+export function notAuthorisedPage(email, name) {
+  return `<!doctype html>
+<html lang="en-GB">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Not authorised · Linkly</title><style>${FRAPPE}</style></head>
+<body>
+<div class="center">
+  <div class="authbox">
+    <div class="logo">${xSvg}</div>
+    <h1>Not on the list</h1>
+    <p>Signed in as <strong>${esc(name || email)}</strong> (${esc(email)}), but this address isn't authorised to use Linkly.</p>
+    <p style="font-size:13px">Ask Jacob to add you under People.</p>
+    <a class="btn" href="${esc(config.fallbackUrl)}">Go to jacob.navaratne.uk</a>
+  </div>
+</div>
+</body>
+</html>`
+}
+
+export function fallbackPage(host) {
+  return `<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Linkly · ${esc(host)}</title><style>${FRAPPE}</style>
+<meta http-equiv="refresh" content="4;url=${esc(config.fallbackUrl)}">
+</head>
+<body>
+<div class="center">
+  <div class="stage">
+    <div class="ico">${linkSvg}</div>
+    <h1>This Linkly redirect isn't set up yet</h1>
+    <div class="mono-host">${esc(host)}</div>
+    <p>Jacob has been notified and can point this CNAME somewhere from the dashboard.</p>
+    <div class="actions" style="justify-content:center">
+      <a class="btn" href="${esc(config.fallbackUrl)}">Continue to jacob.navaratne.uk</a>
+      <a class="btn ghost" href="${esc(config.publicUrl)}/setup?host=${encodeURIComponent(host)}" ${''}>Set up this link</a>
+    </div>
+    <div class="countdown">Forwarding automatically in 4 seconds…</div>
+  </div>
+</div>
+</body>
+</html>`
+}
+
+export function gatePage(host, error = '') {
+  return `<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Password · ${esc(host)}</title><style>${FRAPPE}</style></head>
+<body>
+<div class="center">
+  <div class="authbox gate">
+    <div class="logo">${lockSvg}</div>
+    <h1>Password required</h1>
+    <p><span class="mono">${esc(host)}</span> is protected.</p>
+    ${error ? `<p style="color:var(--red)">${esc(error)}</p>` : ''}
+    <form method="post" action="/gate">
+      <input type="hidden" name="host" value="${esc(host)}">
+      <input type="password" name="password" placeholder="Password" autofocus autocomplete="current-password">
+      <div class="actions"><button class="btn primary" type="submit" style="width:100%;justify-content:center">Unlock & continue</button></div>
+    </form>
+    <div class="foot"><a href="${esc(config.fallbackUrl)}">Or go to jacob.navaratne.uk</a></div>
+  </div>
+</div>
+</body>
+</html>`
+}
+
+export function errorPage(status, title, detail = '') {
+  return `<!doctype html>
+<html lang="en-GB">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${esc(title)} · Linkly</title><style>${FRAPPE}</style></head>
+<body>
+<div class="center">
+  <div class="stage">
+    <div class="ico">${xSvg}</div>
+    <h1>${esc(title)}</h1>
+    ${detail ? `<p>${esc(detail)}</p>` : ''}
+    <div class="actions" style="justify-content:center">
+      <a class="btn" href="/">Linkly dashboard</a>
+      <a class="btn ghost" href="${esc(config.fallbackUrl)}">jacob.navaratne.uk</a>
+    </div>
+  </div>
+</div>
+</body>
+</html>`
+}
+
+// ---- dashboard pages ----
+
+export function redirectsPage({ user, pending, redirects, stats, notice, error, hosts }) {
+  const pendingCards = pending.length
+    ? `<h2>Ready to connect <span class="badge yellow">${pending.length}</span></h2>
+      <div class="grid">${pending.map((p) => `
+        <div class="card">
+          <h3><span class="mono">${esc(p.host)}</span></h3>
+          <p class="hint">New CNAME detected ${esc(ukTime(new Date(p.detected_at)))}. Nothing points anywhere yet.</p>
+          <a class="btn primary sm" href="/setup?host=${encodeURIComponent(p.host)}">Set up redirect</a>
+        </div>`).join('')}
+      </div>` : ''
+
+  const rows = redirects.map((r) => {
+    const st = stats[r.host] || { total: 0 }
+    const status = r.enabled
+      ? '<span class="badge green">Live</span>'
+      : '<span class="badge red">Paused</span>'
+    return `<tr>
+      <td><strong>${esc(r.name || r.host)}</strong><br><span class="mono" style="color:var(--subtext0);font-size:12.5px">${esc(r.host)}</span></td>
+      <td class="dest">${esc(r.destination)}</td>
+      <td>${r.password ? '<span class="badge yellow">Password</span>' : ''} ${status}</td>
+      <td style="text-align:right">${st.total}</td>
+      <td style="text-align:right;white-space:nowrap">
+        <a class="btn sm" href="/setup?host=${encodeURIComponent(r.host)}">Edit</a>
+        <a class="btn sm" href="/analytics?ref=${encodeURIComponent(r.host)}">Stats</a>
+      </td>
+    </tr>`
+  }).join('')
+
+  const body = `
+    ${notice ? `<div class="toast">${esc(notice)}</div>` : ''}
+    ${error ? `<div class="toast err">${esc(error)}</div>` : ''}
+    <div class="page-head">
+      <h1>Redirects</h1>
+      <a class="btn primary sm" href="/setup">+ New redirect</a>
+    </div>
+    <p class="sub">Point any CNAME at <code>link.navaratne.uk</code> and it appears here automatically.</p>
+    ${pendingCards}
+    <h2>All redirects</h2>
+    ${redirects.length ? `
+      <div class="card" style="padding:6px 12px">
+        <table>
+          <thead><tr><th>Name</th><th>Destination</th><th>Status</th><th style="text-align:right">Hits (30d)</th><th></th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>` : `
+      <div class="empty">
+        <strong>No redirects yet</strong>
+        CNAME a domain to <span class="mono">link.navaratne.uk</span>, visit it once, and it shows up here ready to connect.
+      </div>`}
+    ${hosts && hosts.length ? `
+      <h2>Your short links on navaratne.uk</h2>
+      <div class="card">
+        <p class="hint" style="margin-bottom:10px">Live now — customise the targets under <a href="/settings">Settings</a>.</p>
+        <div class="pill-list">${hosts.map((h) => `<span class="pill">${esc(h)}</span>`).join('')}</div>
+      </div>` : ''}`
+  return shell({ title: 'Redirects', body, user, active: 'redirects' })
+}
+
+export function setupPage({ user, host, redirect, error, isNew }) {
+  const r = redirect || {}
+  const body = `
+    <div class="page-head"><h1>${isNew ? 'New redirect' : 'Edit redirect'}</h1></div>
+    <p class="sub">Configure where <span class="mono">${esc(host || 'your CNAME')}</span> sends visitors.</p>
+    ${error ? `<div class="toast err">${esc(error)}</div>` : ''}
+    <form method="post" action="/setup">
+      <input type="hidden" name="host" value="${esc(host)}">
+      <div class="card">
+        <h3>Destination</h3>
+        <p class="hint">Where visitors land. Must be a full http(s) URL.</p>
+        <label for="destination">Forward to</label>
+        <input type="url" id="destination" name="destination" required placeholder="https://jacob.navaratne.uk"
+          value="${esc(r.destination || '')}">
+        <div class="row">
+          <div>
+            <label for="name">Name <span class="opt">(shown in the dashboard)</span></label>
+            <input type="text" id="name" name="name" placeholder="My cool link" value="${esc(r.name || '')}">
+          </div>
+          <div>
+            <label for="slug">Slug <span class="opt">(optional path on link.navaratne.uk)</span></label>
+            <input type="text" id="slug" name="slug" placeholder="cool" value="${esc(r.slug || '')}"
+              pattern="[a-z0-9-_]*">
+          </div>
+        </div>
+
+        <details class="adv">
+          <summary>Advanced options</summary>
+          <label for="status_code">Redirect type</label>
+          <select id="status_code" name="status_code">
+            <option value="302" ${r.status_code !== 301 ? 'selected' : ''}>302 — temporary (recommended, changes apply instantly)</option>
+            <option value="301" ${r.status_code === 301 ? 'selected' : ''}>301 — permanent (browsers cache aggressively)</option>
+          </select>
+          <label for="password">Password protection <span class="opt">(blank = none)</span></label>
+          <input type="text" id="password" name="password" placeholder="Leave blank to disable"
+            value="${esc(r.password || '')}" autocomplete="off">
+          <span class="desc" style="color:var(--overlay0);font-size:12.5px">Visitors must enter this before being forwarded.</span>
+          <label class="check">
+            <input type="checkbox" name="enabled" value="1" ${r.enabled === undefined || r.enabled ? 'checked' : ''}>
+            <span>Enabled<span class="desc">Turn off to show a paused page instead of redirecting.</span></span>
+          </label>
+        </details>
+
+        <div class="actions">
+          <button class="btn primary" type="submit">${isNew ? 'Create redirect' : 'Save changes'}</button>
+          <a class="btn ghost" href="/">Cancel</a>
+          ${!isNew && r.id ? `<button class="btn danger" type="submit" form="delete-form" style="margin-left:auto">Delete</button>` : ''}
+        </div>
+      </div>
+    </form>
+    ${!isNew && r.id ? `
+      <form id="delete-form" method="post" action="/delete" onsubmit="return confirm('Delete ${esc(host)}?')">
+        <input type="hidden" name="id" value="${r.id}">
+      </form>` : ''}`
+  return shell({ title: isNew ? 'New redirect' : 'Edit', body, user, active: 'redirects' })
+}
+
+export function analyticsPage({ user, ref, kind, stats, days = 30 }) {
+  const max = Math.max(1, ...stats.daily.map((d) => d.c))
+  const bars = []
+  // fill empty days so the chart is continuous
+  const today = new Date()
+  for (let i = days - 1; i >= 0; i--) {
+    const d = new Date(today.getTime() - i * 86400000)
+    const key = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/London', year: 'numeric', month: '2-digit', day: '2-digit' }).format(d)
+    const found = stats.daily.find((x) => x.day === key)
+    bars.push({ key, c: found ? found.c : 0 })
+  }
+  const chart = bars.map((b) =>
+    `<div class="bar" style="height:${Math.max(2, Math.round((b.c / max) * 100))}%"><span>${b.key}: ${b.c}</span></div>`).join('')
+
+  const refRows = stats.referrers.map((r) =>
+    `<tr><td class="dest">${esc(r.d)}</td><td style="text-align:right">${r.c}</td></tr>`).join('')
+
+  const body = `
+    <div class="page-head">
+      <h1>${esc(ref)}</h1>
+      <span class="badge blue">${kind === 'short' ? 'navaratne.uk short' : 'CNAME redirect'}</span>
+    </div>
+    <p class="sub">Last ${days} days · UK time</p>
+    <div class="stat-row">
+      <div class="stat"><div class="n">${stats.total}</div><div class="l">Hits</div></div>
+      <div class="stat"><div class="n">${stats.daily.length ? stats.daily[stats.daily.length - 1].c : 0}</div><div class="l">Today</div></div>
+      <div class="stat"><div class="n">${stats.daily.length ? Math.round(stats.total / days) : 0}</div><div class="l">Daily avg</div></div>
+    </div>
+    <div class="card">
+      <h3>Daily hits</h3>
+      <div class="chart">${chart}</div>
+      <div class="chart-x"><span>${bars[0]?.key}</span><span>${bars[bars.length - 1]?.key}</span></div>
+    </div>
+    <div class="card">
+      <h3>Top destinations / referrers</h3>
+      <table>
+        <thead><tr><th>Value</th><th style="text-align:right">Hits</th></tr></thead>
+        <tbody>${refRows || '<tr><td colspan="2" style="color:var(--subtext0)">No data yet.</td></tr>'}</tbody>
+      </table>
+    </div>
+    <a class="btn ghost" href="/">← Back to redirects</a>`
+  return shell({ title: `Analytics · ${ref}`, body, user, active: 'analytics' })
+}
+
+export function analyticsIndexPage({ user, rows }) {
+  const body = `
+    <div class="page-head"><h1>Analytics</h1></div>
+    <p class="sub">All tracked Linkly traffic, last 30 days.</p>
+    ${rows.length ? `
+      <div class="card" style="padding:6px 12px">
+        <table>
+          <thead><tr><th>Ref</th><th>Type</th><th style="text-align:right">Hits (30d)</th><th></th></tr></thead>
+          <tbody>${rows.map((r) => `
+            <tr>
+              <td><span class="mono">${esc(r.ref)}</span></td>
+              <td><span class="badge ${r.kind === 'short' ? 'blue' : 'green'}">${esc(r.kind)}</span></td>
+              <td style="text-align:right">${r.total}</td>
+              <td style="text-align:right"><a class="btn sm" href="/analytics?ref=${encodeURIComponent(r.ref)}&kind=${encodeURIComponent(r.kind)}">Open</a></td>
+            </tr>`).join('')}</tbody>
+        </table>
+      </div>` : `
+      <div class="empty"><strong>Nothing tracked yet</strong>Redirects and navaratne.uk short links show up here as they get used.</div>`}`
+  return shell({ title: 'Analytics', body, user, active: 'analytics' })
+}
+
+export function settingsPage({ user, settings, notice, error }) {
+  const enabled = new Set(settings.shorts_enabled.split(',').map((s) => s.trim()).filter(Boolean))
+  const shortKeys = [
+    ['gh', '/gh & /gh/*', 'GitHub — /gh opens your profile, /gh/linkly opens github.com/&lt;user&gt;/linkly'],
+    ['ig', '/ig', 'Instagram'],
+    ['fb', '/fb', 'Facebook'],
+    ['slack', '/slack', 'Slack'],
+    ['linkedin', '/linkedin & /lkd', 'LinkedIn']
+  ]
+  const body = `
+    <div class="page-head"><h1>Settings</h1></div>
+    <p class="sub">navaratne.uk short-link targets. Changes go live instantly (5-minute client cache).</p>
+    ${notice ? `<div class="toast">${esc(notice)}</div>` : ''}
+    ${error ? `<div class="toast err">${esc(error)}</div>` : ''}
+    <form method="post" action="/settings">
+      <div class="card">
+        <h3>Short link targets</h3>
+        <p class="hand hint">Every field is a full URL. The <span class="mono">/gh</span> username is just the GitHub handle.</p>
+        <label for="gh_username">GitHub username <span class="opt">(for /gh and /gh/*)</span></label>
+        <input type="text" id="gh_username" name="gh_username" value="${esc(settings.gh_username)}" placeholder="JacobNavaratne">
+        <div class="row">
+          <div>
+            <label for="ig_url">Instagram <span class="opt">(/ig)</span></label>
+            <input type="url" id="ig_url" name="ig_url" value="${esc(settings.ig_url)}">
+          </div>
+          <div>
+            <label for="fb_url">Facebook <span class="opt">(/fb)</span></label>
+            <input type="url" id="fb_url" name="fb_url" value="${esc(settings.fb_url)}">
+          </div>
+        </div>
+        <div class="row">
+          <div>
+            <label for="slack_url">Slack <span class="opt">(/slack)</span></label>
+            <input type="url" id="slack_url" name="slack_url" value="${esc(settings.slack_url)}">
+          </div>
+          <div>
+            <label for="linkedin_url">LinkedIn <span class="opt">(/linkedin, /lkd)</span></label>
+            <input type="url" id="linkedin_url" name="linkedin_url" value="${esc(settings.linkedin_url)}">
+          </div>
+        </div>
+        <label>Which shorts are live</label>
+        <div class="pill-list" style="margin-top:6px">
+          ${shortKeys.map(([key, label]) => `
+            <label class="check" style="margin:0">
+              <input type="checkbox" name="short_${key}" value="1" ${enabled.has(key) ? 'checked' : ''}>
+              <span class="mono">${esc(label.split(' ')[0])}</span>
+            </label>`).join('')}
+        </div>
+      </div>
+      <div class="card">
+        <h3>Linkly</h3>
+        <p class="hint">Service info.</p>
+        <table>
+          <tr><td>Dashboard</td><td class="dest">${esc(config.publicUrl)}</td></tr>
+          <tr><td>CNAME target</td><td class="dest">link.navaratne.uk</td></tr>
+          <tr><td>Log channel</td><td class="dest">${esc(config.slack.logChannel)}</td></tr>
+          <tr><td>Fallback</td><td class="dest">${esc(config.fallbackUrl)}</td></tr>
+        </table>
+      </div>
+      <div class="actions"><button class="btn primary" type="submit">Save settings</button></div>
+    </form>`
+  return shell({ title: 'Settings', body, user, active: 'settings' })
+}
+
+export function peoplePage({ user, people, notice, error, editUser = null }) {
+  const allPerms = [
+    ['redirects', 'Create & edit redirects'],
+    ['analytics', 'View analytics'],
+    ['settings', 'Edit settings (short links)'],
+    ['people', 'Manage people']
+  ]
+  const rows = people.map((p) => {
+    const perms = JSON.parse(p.perms || '[]')
+    const superAdmin = isSuperAdmin(p.email)
+    return `<tr>
+      <td><strong>${esc(p.name || '—')}</strong><br><span style="color:var(--subtext0);font-size:13px">${esc(p.email)}</span></td>
+      <td>${superAdmin ? '<span class="badge">Super admin</span>' : perms.map((x) => `<span class="badge blue">${esc(x)}</span>`).join(' ')}</td>
+      <td style="color:var(--subtext0);font-size:13px">${p.last_login ? esc(ukTime(new Date(p.last_login))) : 'Never'}</td>
+      <td style="text-align:right;white-space:nowrap">
+        ${superAdmin ? '' : `
+          <a class="btn sm" href="/people?edit=${p.id}">Edit</a>
+          <form method="post" action="/people/delete" style="display:inline" onsubmit="return confirm('Remove ${esc(p.email)}?')">
+            <input type="hidden" name="id" value="${p.id}">
+            <button class="btn sm danger" type="submit">Remove</button>
+          </form>`}
+      </td>
+    </tr>`
+  }).join('')
+
+  const editId = editUser
+  const editPerms = editId ? new Set(JSON.parse(editId.perms || '[]')) : null
+
+  const body = `
+    <div class="page-head"><h1>People</h1></div>
+    <p class="sub">Who can sign in with Hack Club Auth. Their name is pulled from HCA when they log in.</p>
+    ${notice ? `<div class="toast">${esc(notice)}</div>` : ''}
+    ${error ? `<div class="toast err">${esc(error)}</div>` : ''}
+    <div class="card" style="padding:6px 12px">
+      <table>
+        <thead><tr><th>Person</th><th>Permissions</th><th>Last login</th><th></th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+    <div class="grid two">
+      <form class="card" method="post" action="/people">
+        <h3>Add someone</h3>
+        <p class="hint">Enter their HCA email — the account is created and their name appears on their first login.</p>
+        <label for="email">Email</label>
+        <input type="email" id="email" name="email" required placeholder="friend@example.com">
+        <label>Permissions</label>
+        ${allPerms.map(([key, label]) => `
+          <label class="check"><input type="checkbox" name="perm_${key}" value="1" ${key !== 'people' ? 'checked' : ''}>
+          <span>${esc(label)}</span></label>`).join('')}
+        <div class="actions"><button class="btn primary" type="submit">Add person</button></div>
+      </form>
+      ${editId ? `
+      <form class="card" method="post" action="/people/update">
+        <h3>Edit ${esc(editId.name || editId.email)}</h3>
+        <p class="hint">Tick what this person can do.</p>
+        <input type="hidden" name="id" value="${editId.id}">
+        ${allPerms.map(([key, label]) => `
+          <label class="check"><input type="checkbox" name="perm_${key}" value="1" ${editPerms.has(key) ? 'checked' : ''}>
+          <span>${esc(label)}</span></label>`).join('')}
+        <div class="actions">
+          <button class="btn primary" type="submit">Save permissions</button>
+          <a class="btn ghost" href="/people">Cancel</a>
+        </div>
+      </form>` : ''}`
+  return shell({ title: 'People', body, user, active: 'people' })
+}

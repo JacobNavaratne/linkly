@@ -1,0 +1,17 @@
+{
+  "name": "linkly",
+  "version": "1.0.0",
+  "description": "Linkly — CNAME-powered redirects, short links and analytics for navaratne.uk",
+  "type": "module",
+  "private": true,
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test 'test/*.test.js'"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "MIT"
+}

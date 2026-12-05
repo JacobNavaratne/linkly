@@ -1,0 +1,541 @@
+// Linkly server — zero-dependency Node
+// one process serves: (1) the dashboard on link.navaratne.uk, (2) the redirect
+// engine for every other Host header that CNAMEs here, (3) the public APIs
+// used by the navaratne.uk short-link stubs.
+
+import { createServer } from 'node:http'
+import { randomBytes, createHash, timingSafeEqual } from 'node:crypto'
+import { config } from './config.js'
+import {
+  listRedirects, getRedirectByHost, getRedirectById, upsertRedirect, deleteRedirect,
+  listPendingHosts, getPendingHost, insertPendingHost, setPendingSlackTs, markPendingLinked,
+  removePendingHost, recordEvent, refStats, overviewStats, listUsers, findUserById,
+  findUserByEmail, upsertUser, setUserPerms, deleteUser, getAllSettings, setSetting, getSetting
+} from './db.js'
+import {
+  authorizeUrl, makeState, verifyState, completeLogin, sessionUser, startSession,
+  setSessionCookie, clearSessionCookie, endSession, can, isSuperAdmin, parseCookies, sign, safeEqual
+} from './auth.js'
+import { dmNewCname, editDmLinked, editDmRemoved, logToChannel, logHit } from './slack.js'
+import { ukTime, esc, hostFromRequest, validUrl } from './util.js'
+import {
+  loginPage, notAuthorisedPage, fallbackPage, gatePage, errorPage,
+  redirectsPage, setupPage, analyticsPage, analyticsIndexPage, settingsPage, peoplePage
+} from './views.js'
+
+const DASHBOARD_HOST = 'link.navaratne.uk'
+
+// ---------- tiny helpers ----------
+
+function send(res, status, body, headers = {}) {
+  const buf = Buffer.from(body)
+  res.writeHead(status, {
+    'Content-Type': headers['Content-Type'] || 'text/html; charset=utf-8',
+    'Content-Length': buf.length,
+    ...headers
+  })
+  res.end(buf)
+}
+
+function json(res, status, obj, headers = {}) {
+  send(res, status, JSON.stringify(obj), {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Access-Control-Allow-Origin': '*',
+    ...headers
+  })
+}
+
+function redirect(res, location, status = 302, headers = {}) {
+  res.writeHead(status, { Location: location, ...headers })
+  res.end()
+}
+
+function readBody(req, limit = 64 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0
+    const chunks = []
+    req.on('data', (c) => {
+      size += c.length
+      if (size > limit) { reject(new Error('body too large')); req.destroy(); return }
+      chunks.push(c)
+    })
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+    req.on('error', reject)
+  })
+}
+
+function parseForm(body) {
+  const out = {}
+  for (const [k, v] of new URLSearchParams(body)) out[k] = v
+  return out
+}
+
+function csrfOk(req) {
+  // SameSite=Lax already blocks cross-site POSTs from other origins' forms
+  // in modern browsers; this is belt-and-braces for older ones.
+  const origin = req.headers.origin
+  if (!origin) return true
+  try {
+    return new URL(origin).host === (req.headers.host || '')
+  } catch {
+    return false
+  }
+}
+
+// ---------- redirect engine ----------
+
+const seenHosts = new Set() // in-memory guard so we don't hammer slack for repeats
+
+function logFallback(host) {
+  logToChannel(`⚠️ CNAME ${host} fell back onto page (unconfigured) — forwarded to ${config.fallbackUrl} · ${ukTime()}`)
+}
+
+async function handleForeignHost(req, res, host) {
+  // 1. exact slug match on link.navaratne.uk/<slug> lives on the dashboard host,
+  //    but a foreign host with a path still resolves by host first.
+  const r = getRedirectByHost(host)
+
+  if (!r) {
+    // brand-new CNAME: record it, DM Jacob once, log to the channel
+    const pending = getPendingHost(host)
+    if (!pending) {
+      insertPendingHost(host)
+      const ts = await dmNewCname(host)
+      if (ts) setPendingSlackTs(host, ts)
+      logToChannel(`🔎 new CNAME detected from ${host} — DM'd Jacob to set up the redirect · ${ukTime()}`)
+    } else if (!pending.linked && !seenHosts.has(host)) {
+      // repeat unconfigured hit — log at most once per process lifetime per host
+      logFallback(host)
+    }
+    seenHosts.add(host)
+    recordEvent({ kind: 'fallback', ref: host, destination: '', status: 200, ms: 0 })
+    return send(res, 200, fallbackPage(host))
+  }
+
+  if (!r.enabled) {
+    recordEvent({ kind: 'fallback', ref: host, destination: '', status: 503, ms: 0 })
+    return send(res, 503, errorPage(503, 'This redirect is paused', `${host} is currently disabled.`))
+  }
+
+  // password gate
+  if (r.password) {
+    const cookies = parseCookies(req)
+    const gateKey = `linkly_gate_${createHash('sha256').update(host).digest('hex').slice(0, 16)}`
+    const expected = sign(`${host}:${r.password}`)
+    const given = cookies[gateKey]
+    const unlocked = given && safeEqual(given, expected)
+    if (!unlocked) {
+      recordEvent({ kind: 'password_deny', ref: host, destination: r.destination, status: 401, ms: 0 })
+      logHit(`🔐 \`${host}\` password gate shown · ${ukTime()}`)
+      return send(res, 200, gatePage(host))
+    }
+  }
+
+  const start = performance.now()
+  const location = r.destination
+  const headers = {}
+  if (r.password) {
+    const gateKey = `linkly_gate_${createHash('sha256').update(host).digest('hex').slice(0, 16)}`
+    const value = `${sign(`${host}:${r.password}`)}`
+    const parts = [`${gateKey}=${value}`, 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Max-Age=86400']
+    if (config.cookieSecure) parts.push('Secure')
+    headers['Set-Cookie'] = parts.join('; ')
+  }
+  const ms = performance.now() - start
+  recordEvent({ kind: 'redirect', ref: host, destination: location, status: r.status_code, ms })
+  logHit(`➡️ \`${host}\` → ${location} · ${r.status_code} · ${ms.toFixed(1)}ms · ${ukTime()}`)
+  redirect(res, location, r.status_code, headers)
+}
+
+// ---------- slug redirects on link.navaratne.uk (e.g. link.navaratne.uk/cool) ----------
+
+function trySlug(req, res, path) {
+  const slug = path.replace(/^\//, '').toLowerCase()
+  if (!slug || slug.includes('/')) return false
+  const match = listRedirects().find((r) => r.slug && r.slug.toLowerCase() === slug)
+  if (!match) return false
+  if (!match.enabled) {
+    send(res, 503, errorPage(503, 'This redirect is paused', `${match.host} is currently disabled.`))
+    return true
+  }
+  const ms = 0
+  recordEvent({ kind: 'redirect', ref: match.slug, destination: match.destination, status: match.status_code, ms })
+  logHit(`➡️ \`/${match.slug}\` → ${match.destination} · ${match.status_code} · ${ukTime()}`)
+  redirect(res, match.destination, match.status_code)
+  return true
+}
+
+// ---------- auth helpers for dashboard routes ----------
+
+function requireUser(perm) {
+  return (req, res, user) => {
+    if (!user) { redirect(res, '/login'); return false }
+    if (perm && !can(user, perm)) {
+      send(res, 403, errorPage(403, 'Not allowed', `Your account can't do that.`))
+      return false
+    }
+    return true
+  }
+}
+
+async function handleLogin(res, req) {
+  const state = makeState()
+  res.setHeader('Set-Cookie', [
+    `linkly_state=${state}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600${config.cookieSecure ? '; Secure' : ''}`
+  ].join('; '))
+  redirect(res, authorizeUrl(state))
+}
+
+async function handleCallback(req, res) {
+  const url = new URL(req.url, `http://${req.headers.host}`)
+  const code = url.searchParams.get('code')
+  const state = url.searchParams.get('state')
+  const cookies = parseCookies(req)
+
+  if (!code || !verifyState(state, cookies.linkly_state)) {
+    return send(res, 400, errorPage(400, 'Login failed', 'Missing or stale OAuth state. Try again.'))
+  }
+
+  try {
+    const result = await completeLogin(code)
+    if (!result.authorised) {
+      return send(res, 403, notAuthorisedPage(result.email, result.name))
+    }
+    setSessionCookie(res, result.token)
+    clearStateCookie(res)
+    redirect(res, '/')
+  } catch (err) {
+    console.error('[linkly] login error:', err)
+    send(res, 502, errorPage(502, 'Login failed', err.message))
+  }
+}
+
+function clearStateCookie(res) {
+  res.setHeader('Set-Cookie', `linkly_state=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${config.cookieSecure ? '; Secure' : ''}`)
+}
+
+// ---------- public APIs for navaratne.uk stubs ----------
+
+function shortsConfig() {
+  const s = getAllSettings()
+  const enabled = new Set(s.shorts_enabled.split(',').map((x) => x.trim()).filter(Boolean))
+  const out = {}
+  if (enabled.has('gh')) out.gh = { user: s.gh_username, url: `https://github.com/${s.gh_username}` }
+  if (enabled.has('ig')) out.ig = { url: s.ig_url }
+  if (enabled.has('fb')) out.fb = { url: s.fb_url }
+  if (enabled.has('slack')) out.slack = { url: s.slack_url }
+  if (enabled.has('linkedin')) out.linkedin = { url: s.linkedin_url }
+  if (enabled.has('lkd')) out.lkd = { url: s.linkedin_url }
+  return out
+}
+
+// ---------- dashboard routes ----------
+
+async function handleDashboard(req, res, user) {
+  const url = new URL(req.url, `http://${req.headers.host}`)
+  const path = url.pathname
+  const method = req.method
+
+  // --- public (no session) ---
+  if (path === '/login' && method === 'GET') return handleLogin(res, req)
+  if (path === '/callback' && method === 'GET') return handleCallback(req, res)
+  if (path === '/gate' && method === 'POST') {
+    const form = parseForm(await readBody(req))
+    const r = getRedirectByHost(String(form.host || '').toLowerCase())
+    if (!r || !r.password) return redirect(res, '/')
+    if (form.password === r.password) {
+      const gateKey = `linkly_gate_${createHash('sha256').update(r.host).digest('hex').slice(0, 16)}`
+      const parts = [`${gateKey}=${sign(`${r.host}:${r.password}`)}`, 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Max-Age=86400']
+      if (config.cookieSecure) parts.push('Secure')
+      res.setHeader('Set-Cookie', parts.join('; '))
+      logHit(`🔓 \`${r.host}\` password unlocked · ${ukTime()}`)
+      return redirect(res, r.destination, r.status_code)
+    }
+    return send(res, 200, gatePage(r.host, 'Wrong password, try again.'))
+  }
+
+  // --- public JSON for the navaratne.uk stubs ---
+  if (path === '/api/shorts' && method === 'GET') {
+    return json(res, 200, shortsConfig(), { 'Cache-Control': 'public, max-age=300' })
+  }
+  if (path === '/api/track' && method === 'GET') {
+    const ref = url.searchParams.get('ref') || ''
+    const dest = url.searchParams.get('dest') || ''
+    const ms = Number(url.searchParams.get('ms') || 0)
+    if (ref) {
+      recordEvent({ kind: 'short', ref, destination: dest, status: 302, ms })
+      logHit(`🔗 \`${ref}\` used → ${dest || '?'} · worked · transferred in ${Math.round(ms)}ms · ${ukTime()}`)
+    }
+    // 1x1 gif so it works as an <img> beacon too
+    const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64')
+    res.writeHead(200, { 'Content-Type': 'image/gif', 'Content-Length': gif.length, 'Cache-Control': 'no-store' })
+    return res.end(gif)
+  }
+  if (path === '/health') {
+    return json(res, 200, { ok: true, uk: ukTime() })
+  }
+
+  // --- session gate for everything else ---
+  if (path === '/' && method === 'POST') {
+    if (!csrfOk(req)) return send(res, 403, errorPage(403, 'Bad request'))
+    // sign out
+    endSession(req)
+    clearSessionCookie(res)
+    return redirect(res, '/')
+  }
+  if (path === '/logout' && method === 'POST') {
+    endSession(req)
+    clearSessionCookie(res)
+    return redirect(res, '/')
+  }
+
+  if (!user) {
+    if (path === '/') return send(res, 200, loginPage())
+    return redirect(res, '/login')
+  }
+
+  if (path === '/' && method === 'GET') {
+    const pending = listPendingHosts()
+    const redirects = listRedirects()
+    const stats = {}
+    for (const r of redirects) stats[r.host] = refStats(r.host, 'redirect')
+    const hosts = ['/gh', '/gh/linkly', '/ig', '/fb', '/slack', '/linkedin', '/lkd']
+      .filter((h) => {
+        const key = h.slice(1).split('/')[0]
+        return shortsConfig()[key]
+      })
+    return send(res, 200, redirectsPage({
+      user, pending, redirects, stats, hosts,
+      notice: url.searchParams.get('notice'), error: url.searchParams.get('error')
+    }))
+  }
+
+  // --- setup / edit ---
+  if (path === '/setup' && method === 'GET') {
+    const host = (url.searchParams.get('host') || '').toLowerCase()
+    if (!host) return send(res, 200, setupPage({ user, host: '', redirect: null, isNew: true }))
+    const existing = getRedirectByHost(host)
+    return send(res, 200, setupPage({
+      user, host, redirect: existing, isNew: !existing,
+      error: url.searchParams.get('error')
+    }))
+  }
+
+  if (path === '/setup' && method === 'POST') {
+    if (!csrfOk(req)) return send(res, 403, errorPage(403, 'Bad request'))
+    if (!can(user, 'redirects')) return send(res, 403, errorPage(403, 'Not allowed'))
+    const form = parseForm(await readBody(req))
+    const host = String(form.host || '').toLowerCase().trim()
+    const destination = String(form.destination || '').trim()
+
+    if (!host || !/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(host)) {
+      return redirect(res, `/setup?host=${encodeURIComponent(host)}&error=${encodeURIComponent('Invalid host name.')}`)
+    }
+    if (!validUrl(destination)) {
+      return redirect(res, `/setup?host=${encodeURIComponent(host)}&error=${encodeURIComponent('Destination must be a full http(s) URL.')}`)
+    }
+    const slug = String(form.slug || '').trim().toLowerCase()
+    if (slug && !/^[a-z0-9][a-z0-9-_]*$/.test(slug)) {
+      return redirect(res, `/setup?host=${encodeURIComponent(host)}&error=${encodeURIComponent('Slug must be letters, numbers, - or _.')}`)
+    }
+    if (slug && listRedirects().some((r) => r.slug === slug && r.host !== host)) {
+      return redirect(res, `/setup?host=${encodeURIComponent(host)}&error=${encodeURIComponent('That slug is already taken.')}`)
+    }
+
+    const wasPending = !!getPendingHost(host)
+    const r = upsertRedirect({
+      host,
+      name: String(form.name || '').trim(),
+      destination,
+      slug,
+      status_code: Number(form.status_code) === 301 ? 301 : 302,
+      password: String(form.password || '').trim(),
+      enabled: form.enabled === '1',
+      created_by: user.email
+    })
+
+    if (wasPending) {
+      markPendingLinked(host)
+      const pending = getPendingHost(host)
+      if (pending?.slack_ts) await editDmLinked(pending.slack_ts, host, destination)
+      removePendingHost(host)
+      logToChannel(`✅ new CNAME linked: ${host} → ${destination} (by ${user.email}) · ${ukTime()}`)
+    } else {
+      logToChannel(`✏️ redirect updated: ${host} → ${destination} (by ${user.email}) · ${ukTime()}`)
+    }
+
+    return redirect(res, `/?notice=${encodeURIComponent(`Redirect saved: ${host} → ${destination}`)}`)
+  }
+
+  if (path === '/delete' && method === 'POST') {
+    if (!csrfOk(req)) return send(res, 403, errorPage(403, 'Bad request'))
+    if (!can(user, 'redirects')) return send(res, 403, errorPage(403, 'Not allowed'))
+    const form = parseForm(await readBody(req))
+    const r = getRedirectById(Number(form.id))
+    if (r) {
+      deleteRedirect(r.id)
+      // if it was a pending host that never linked, keep the DM; otherwise edit it
+      const pending = getPendingHost(r.host)
+      if (pending?.slack_ts) await editDmRemoved(pending.slack_ts, r.host)
+      removePendingHost(r.host)
+      logToChannel(`🗑️ CNAME removed: ${r.host} (by ${user.email}) · ${ukTime()}`)
+    }
+    return redirect(res, '/?notice=Redirect+deleted')
+  }
+
+  // --- analytics ---
+  if (path === '/analytics' && method === 'GET') {
+    if (!can(user, 'analytics')) return send(res, 403, errorPage(403, 'Not allowed'))
+    const ref = url.searchParams.get('ref')
+    if (!ref) {
+      // index: gather every ref we've tracked
+      const seen = new Map()
+      const rows30 = listRedirects().map((r) => ({ ref: r.host, kind: 'redirect' }))
+      for (const r of listRedirects()) rows30.push({ ref: r.slug || r.host, kind: 'redirect' })
+      // shorts refs come from the settings
+      for (const key of Object.keys(shortsConfig())) rows30.push({ ref: `/${key}`, kind: 'short' })
+      for (const row of rows30) {
+        const id = `${row.ref}|${row.kind}`
+        if (seen.has(id)) continue
+        const st = refStats(row.ref, row.kind)
+        if (st.total > 0) seen.set(id, { ...row, total: st.total })
+      }
+      return send(res, 200, analyticsIndexPage({ user, rows: [...seen.values()] }))
+    }
+    const kind = url.searchParams.get('kind') || 'redirect'
+    return send(res, 200, analyticsPage({ user, ref, kind, stats: refStats(ref, kind) }))
+  }
+
+  // --- settings ---
+  if (path === '/settings' && method === 'GET') {
+    if (!can(user, 'settings')) return send(res, 403, errorPage(403, 'Not allowed'))
+    return send(res, 200, settingsPage({
+      user, settings: getAllSettings(),
+      notice: url.searchParams.get('notice'), error: url.searchParams.get('error')
+    }))
+  }
+
+  if (path === '/settings' && method === 'POST') {
+    if (!csrfOk(req)) return send(res, 403, errorPage(403, 'Bad request'))
+    if (!can(user, 'settings')) return send(res, 403, errorPage(403, 'Not allowed'))
+    const form = parseForm(await readBody(req))
+    const gh = String(form.gh_username || '').trim().replace(/^@/, '')
+    if (!/^[A-Za-z0-9-]+$/.test(gh)) {
+      return redirect(res, '/settings?error=' + encodeURIComponent('Invalid GitHub username.'))
+    }
+    const urlFields = ['ig_url', 'fb_url', 'slack_url', 'linkedin_url']
+    for (const f of urlFields) {
+      if (form[f] && !validUrl(form[f])) {
+        return redirect(res, '/settings?error=' + encodeURIComponent(`${f} must be a full URL.`))
+      }
+    }
+    setSetting('gh_username', gh)
+    for (const f of urlFields) setSetting(f, String(form[f] || ''))
+    const shorts = ['gh', 'ig', 'fb', 'slack', 'linkedin', 'lkd']
+      .filter((k) => form[`short_${k}`] === '1')
+    setSetting('shorts_enabled', shorts.join(','))
+    logToChannel(`⚙️ settings updated by ${user.email} · shorts: ${shorts.join(', ') || 'none'} · ${ukTime()}`)
+    return redirect(res, '/settings?notice=' + encodeURIComponent('Settings saved — live in under 5 minutes.'))
+  }
+
+  // --- people ---
+  if (path === '/people' && method === 'GET') {
+    if (!can(user, 'people')) return send(res, 403, errorPage(403, 'Not allowed'))
+    const editId = Number(url.searchParams.get('edit') || 0)
+    const editUser = editId ? findUserById(editId) : null
+    return send(res, 200, peoplePage({
+      user, people: listUsers(), editUser,
+      notice: url.searchParams.get('notice'), error: url.searchParams.get('error')
+    }))
+  }
+
+  const permsFromForm = (form) => {
+    const all = ['redirects', 'analytics', 'settings', 'people']
+    return all.filter((p) => form[`perm_${p}`] === '1')
+  }
+
+  if (path === '/people' && method === 'POST') {
+    if (!csrfOk(req)) return send(res, 403, errorPage(403, 'Bad request'))
+    if (!can(user, 'people')) return send(res, 403, errorPage(403, 'Not allowed'))
+    const form = parseForm(await readBody(req))
+    const email = String(form.email || '').toLowerCase().trim()
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+      return redirect(res, '/people?error=' + encodeURIComponent('Invalid email address.'))
+    }
+    if (findUserByEmail(email) || isSuperAdmin(email)) {
+      return redirect(res, '/people?error=' + encodeURIComponent('That person is already added.'))
+    }
+    upsertUser({ email, name: '', perms: permsFromForm(form) })
+    logToChannel(`➕ person added: ${email} (perms: ${permsFromForm(form).join(', ') || 'none'}) by ${user.email} · ${ukTime()}`)
+    return redirect(res, '/people?notice=' + encodeURIComponent(`Added ${email} — their name appears after their first HCA login.`))
+  }
+
+  if (path === '/people/update' && method === 'POST') {
+    if (!csrfOk(req)) return send(res, 403, errorPage(403, 'Bad request'))
+    if (!can(user, 'people')) return send(res, 403, errorPage(403, 'Not allowed'))
+    const form = parseForm(await readBody(req))
+    const target = findUserById(Number(form.id))
+    if (target && !isSuperAdmin(target.email)) {
+      setUserPerms(target.id, permsFromForm(form))
+      logToChannel(`🔑 permissions changed for ${target.email}: ${permsFromForm(form).join(', ') || 'none'} (by ${user.email}) · ${ukTime()}`)
+    }
+    return redirect(res, '/people?notice=' + encodeURIComponent('Permissions updated.'))
+  }
+
+  if (path === '/people/delete' && method === 'POST') {
+    if (!csrfOk(req)) return send(res, 403, errorPage(403, 'Bad request'))
+    if (!can(user, 'people')) return send(res, 403, errorPage(403, 'Not allowed'))
+    const form = parseForm(await readBody(req))
+    const target = findUserById(Number(form.id))
+    if (target && !isSuperAdmin(target.email)) {
+      deleteUser(target.id)
+      logToChannel(`➖ person removed: ${target.email} (by ${user.email}) · ${ukTime()}`)
+    }
+    return redirect(res, '/people?notice=' + encodeURIComponent('Person removed.'))
+  }
+
+  // default: home for authenticated users
+  if (path === '/') return redirect(res, '/')
+  send(res, 404, errorPage(404, 'Page not found', `No route for ${path}`))
+}
+
+// ---------- request entry ----------
+
+async function onRequest(req, res) {
+  const host = hostFromRequest(req)
+  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`)
+
+  // dashboard host (or direct-to-port access during setup)
+  const isDashboardHost =
+    host === DASHBOARD_HOST ||
+    host === 'localhost' || host === '127.0.0.1' || host.endsWith('.hackclub.app') ||
+    host.startsWith('link.')
+
+  try {
+    if (isDashboardHost) {
+      // slug redirects live on the dashboard host too
+      if (req.method === 'GET' && trySlug(req, res, url.pathname)) return
+      const user = sessionUser(req)
+      return await handleDashboard(req, res, user)
+    }
+    // any other host = a CNAME pointing at Linkly
+    return await handleForeignHost(req, res, host)
+  } catch (err) {
+    console.error('[linkly] request error:', err)
+    if (!res.headersSent) {
+      send(res, 500, errorPage(500, 'Something broke', 'The error has been logged.'))
+    } else {
+      res.end()
+    }
+  }
+}
+
+const server = createServer((req, res) => {
+  onRequest(req, res)
+})
+
+server.listen(config.port, () => {
+  console.log(`[linkly] listening on :${config.port} · dashboard: ${config.publicUrl}`)
+  console.log(`[linkly] log channel: ${config.slack.logChannel} · jacob DM: ${config.slack.jacobUserId}`)
+  logToChannel(`🟢 Linkly online — port ${config.port}, ${ukTime()}`)
+})
