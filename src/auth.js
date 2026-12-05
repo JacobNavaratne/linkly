@@ -125,8 +125,12 @@ export async function completeLogin(code) {
   })
   if (!meRes.ok) throw new Error(`me failed: ${meRes.status}`)
   const me = await meRes.json()
+  // HCA returns { identity: { primary_email, first_name, last_name, ... }, scopes }
+  // the identity fields are scope-gated: primary_email needs the "email" scope,
+  // first_name/last_name need the "name" scope (both are in our requested scope)
+  const ident = me.identity || {}
 
-  const email = String(me.email || '').toLowerCase()
+  const email = String(ident.primary_email || '').toLowerCase()
   if (!email) throw new Error('no email from HCA')
 
   const superAdmin = isSuperAdmin(email)
@@ -134,10 +138,10 @@ export async function completeLogin(code) {
 
   // authorised = hardcoded super admin, or explicitly added to the people list
   if (!superAdmin && !existing) {
-    return { authorised: false, email, name: me.name || me.first_name || '' }
+    return { authorised: false, email, name: [ident.first_name, ident.last_name].filter(Boolean).join(' ') }
   }
 
-  const name = [me.first_name, me.last_name].filter(Boolean).join(' ') || me.name || existing?.name || ''
+  const name = [ident.first_name, ident.last_name].filter(Boolean).join(' ') || existing?.name || ''
   const perms = superAdmin
     ? ['redirects', 'analytics', 'settings', 'people']
     : JSON.parse(existing.perms || '["redirects","analytics","settings"]')
