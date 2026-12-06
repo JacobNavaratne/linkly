@@ -56,6 +56,11 @@ export const config = {
     zoneId: process.env.CF_ZONE_ID || ''
   },
 
+  // Linky Socials — LOGO_LOOKUP=off skips the save-time favicon fetch (tests)
+  socials: {
+    logoLookup: process.env.LOGO_LOOKUP !== 'off'
+  },
+
   // where unconfigured CNAMEs eventually land if the visitor skips the wait
   fallbackUrl: process.env.FALLBACK_URL || 'https://jacob.navaratne.uk',
 

@@ -146,7 +146,7 @@ export async function completeLogin(code) {
 
   const name = [ident.first_name, ident.last_name].filter(Boolean).join(' ') || existing?.name || ''
   const perms = superAdmin
-    ? ['redirects', 'analytics', 'settings', 'people']
+    ? ['redirects', 'analytics', 'settings', 'people', 'socials']
     : JSON.parse(existing.perms || '["redirects","analytics","settings"]')
 
   const user = upsertUser({ email, name, perms, lastLogin: true })

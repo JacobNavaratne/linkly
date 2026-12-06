@@ -5,13 +5,16 @@
 
 import { createServer } from 'node:http'
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { config } from './config.js'
 import {
   listRedirects, listShorts, getRedirectByHost, getShortBySlug, getCnameBySlug, slugTaken,
   getRedirectById, upsertRedirect, deleteRedirect,
   listPendingHosts, getPendingHost, insertPendingHost, setPendingSlackTs, markPendingLinked,
   removePendingHost, recordEvent, refStats, overviewStats, listUsers, findUserById,
-  findUserByEmail, upsertUser, setUserPerms, deleteUser, getAllSettings
+  findUserByEmail, upsertUser, setUserPerms, deleteUser, getAllSettings,
+  listSocials, getSocialById, upsertSocial, deleteSocial, moveSocial,
+  getSetting, setSetting
 } from './db.js'
 import {
   authorizeUrl, makeState, verifyState, completeLogin, sessionUser, startSession,
@@ -19,13 +22,18 @@ import {
 } from './auth.js'
 import { dmNewCname, editDmLinked, editDmRemoved, logToChannel, logHit } from './slack.js'
 import { discoverCnames, checkHost } from './dns.js'
+import { socialsRoutes, matchSocialsRoute, cleanRoutesInput, saveSocialsRoutes, lookupLogo } from './socials.js'
 import { ukTime, esc, hostFromRequest, validUrl } from './util.js'
 import {
   loginPage, notAuthorisedPage, fallbackPage, gatePage, errorPage,
-  redirectsPage, setupPage, analyticsPage, analyticsIndexPage, settingsPage, peoplePage
+  redirectsPage, setupPage, analyticsPage, analyticsIndexPage, settingsPage, peoplePage,
+  socialsPublicPage, socialsManagePage
 } from './views.js'
 
 const DASHBOARD_HOST = 'link.navaratne.uk'
+
+// the shared renderer, served verbatim so navaratne.uk/socials can import it
+const socialsRenderSource = readFileSync(new URL('./socials-render.js', import.meta.url), 'utf8')
 
 // ---------- tiny helpers ----------
 
@@ -255,7 +263,7 @@ async function handleDashboard(req, res, user) {
   }
 
   // --- public JSON for the navaratne.uk stubs ---
-  if (path === '/api/shorts' && method === 'GET') {
+  if (path === '/api/shorts' && (method === 'GET' || method === 'HEAD')) {
     return json(res, 200, shortsConfig(), { 'Cache-Control': 'public, max-age=300' })
   }
   if (path === '/api/track' && method === 'GET') {
@@ -273,6 +281,43 @@ async function handleDashboard(req, res, user) {
   }
   if (path === '/health') {
     return json(res, 200, { ok: true, uk: ukTime() })
+  }
+
+  // --- Linky Socials: shared renderer, public API, click tracking, public page ---
+  if (path === '/socials-render.js' && method === 'GET') {
+    return send(res, 200, socialsRenderSource, {
+      'Content-Type': 'text/javascript; charset=utf-8',
+      'Access-Control-Allow-Origin': '*',
+      'Cache-Control': 'public, max-age=300'
+    })
+  }
+  if (path === '/api/socials' && (method === 'GET' || method === 'HEAD')) {
+    return json(res, 200, {
+      title: getSetting('socials_title'),
+      subtitle: getSetting('socials_sub'),
+      routes: socialsRoutes(),
+      entries: listSocials()
+    }, { 'Cache-Control': 'public, max-age=60' })
+  }
+  // every public entry link is /s/<id> — record the click, then 302 on
+  const socialClick = path.match(/^\/s\/(\d+)$/)
+  if (socialClick && method === 'GET') {
+    const entry = getSocialById(Number(socialClick[1]))
+    if (!entry || !entry.enabled) {
+      return send(res, 404, errorPage(404, 'Link not found', 'That social link does not exist or is turned off.'))
+    }
+    recordEvent({ kind: 'social', ref: `social:${entry.id}`, destination: entry.url, status: 302, ms: 0 })
+    logHit(`📣 social "${entry.title}" → ${entry.url} · ${ukTime()}`)
+    return redirect(res, entry.url, 302)
+  }
+  // /socials + the configured aliases, public and pre-session
+  if (matchSocialsRoute(path) && method === 'GET') {
+    return send(res, 200, socialsPublicPage({
+      title: getSetting('socials_title'),
+      subtitle: getSetting('socials_sub'),
+      entries: listSocials(),
+      canManage: can(user, 'socials')
+    }))
   }
 
   // --- session gate for everything else ---
@@ -319,6 +364,92 @@ async function handleDashboard(req, res, user) {
         state: url.searchParams.get('state') || ''
       }
     }))
+  }
+
+  // --- Linky Socials management ---
+  if (path === '/socials/manage' && method === 'GET') {
+    if (!can(user, 'socials')) return send(res, 403, errorPage(403, 'Not allowed'))
+    const entries = listSocials({ includeDisabled: true })
+    const stats = {}
+    for (const entry of entries) stats[entry.id] = refStats(`social:${entry.id}`, 'social')
+    const editId = Number(url.searchParams.get('edit') || 0)
+    return send(res, 200, socialsManagePage({
+      user, entries, stats,
+      edit: editId ? getSocialById(editId) : null,
+      routes: socialsRoutes(),
+      title: getSetting('socials_title'),
+      subtitle: getSetting('socials_sub'),
+      notice: url.searchParams.get('notice'),
+      error: url.searchParams.get('error')
+    }))
+  }
+
+  if (path === '/socials/save' && method === 'POST') {
+    if (!csrfOk(req)) return send(res, 403, errorPage(403, 'Bad request'))
+    if (!can(user, 'socials')) return send(res, 403, errorPage(403, 'Not allowed'))
+    const form = parseForm(await readBody(req))
+    const id = Number(form.id || 0)
+    const title = String(form.title || '').trim()
+    const subtitle = String(form.subtitle || '').trim()
+    const destination = String(form.url || '').trim()
+    const logoInput = String(form.logo || '').trim()
+    const enabled = form.enabled === '1'
+    const back = `/socials/manage${id ? `?edit=${id}` : ''}`
+    const fail = (msg) => redirect(res, `${back}${id ? '&' : '?'}error=${encodeURIComponent(msg)}`)
+
+    if (!title) return fail('Title is required.')
+    if (title.length > 100) return fail('Title must be 100 characters or fewer.')
+    if (subtitle.length > 200) return fail('Subtext must be 200 characters or fewer.')
+    if (!validUrl(destination)) return fail('Destination must be a full http(s) URL.')
+    if (logoInput && !validUrl(logoInput)) return fail('Logo must be a full http(s) URL, or blank to auto-look-up.')
+
+    // blank logo → the company's icon, looked up from the destination host
+    const logo = logoInput || await lookupLogo(destination)
+    upsertSocial({ id, title, subtitle, url: destination, logo, enabled, created_by: user.email })
+
+    logToChannel(id
+      ? `✏️ social link updated: ${title} → ${destination} (by ${user.email}) · ${ukTime()}`
+      : `📣 social link added: ${title} → ${destination}${logo ? '' : ' (no logo found, using the derived one)'} (by ${user.email}) · ${ukTime()}`)
+    return redirect(res, `/socials/manage?notice=${encodeURIComponent(id ? `Saved: ${title}` : `Added: ${title}`)}`)
+  }
+
+  if (path === '/socials/delete' && method === 'POST') {
+    if (!csrfOk(req)) return send(res, 403, errorPage(403, 'Bad request'))
+    if (!can(user, 'socials')) return send(res, 403, errorPage(403, 'Not allowed'))
+    const form = parseForm(await readBody(req))
+    const entry = getSocialById(Number(form.id))
+    if (entry) {
+      deleteSocial(entry.id)
+      logToChannel(`🗑️ social link removed: ${entry.title} (by ${user.email}) · ${ukTime()}`)
+    }
+    return redirect(res, '/socials/manage?notice=' + encodeURIComponent('Social link deleted.'))
+  }
+
+  if (path === '/socials/move' && method === 'POST') {
+    if (!csrfOk(req)) return send(res, 403, errorPage(403, 'Bad request'))
+    if (!can(user, 'socials')) return send(res, 403, errorPage(403, 'Not allowed'))
+    const form = parseForm(await readBody(req))
+    moveSocial(Number(form.id), form.dir === 'up' ? 'up' : 'down')
+    return redirect(res, '/socials/manage?notice=' + encodeURIComponent('Order updated.'))
+  }
+
+  if (path === '/socials/config' && method === 'POST') {
+    if (!csrfOk(req)) return send(res, 403, errorPage(403, 'Bad request'))
+    if (!can(user, 'socials')) return send(res, 403, errorPage(403, 'Not allowed'))
+    const form = parseForm(await readBody(req))
+    const routes = cleanRoutesInput(form.routes)
+    const title = String(form.title || '').trim()
+    if (!routes) {
+      return redirect(res, '/socials/manage?error=' + encodeURIComponent('Routes need at least one usable alias (letters, numbers and - only).'))
+    }
+    if (!title) {
+      return redirect(res, '/socials/manage?error=' + encodeURIComponent('Page title is required.'))
+    }
+    saveSocialsRoutes(routes)
+    setSetting('socials_title', title.slice(0, 100))
+    setSetting('socials_sub', String(form.subtitle || '').trim().slice(0, 200))
+    logToChannel(`📣 socials page updated by ${user.email}: routes = ${routes.join(', ')} · ${ukTime()}`)
+    return redirect(res, '/socials/manage?notice=' + encodeURIComponent(`Saved. Public at ${routes.map((r) => `/${r}`).join(', ')}.`))
   }
 
   // --- setup / edit ---
@@ -518,6 +649,9 @@ async function handleDashboard(req, res, user) {
           if (r.slug) rows.push({ ref: `/${r.slug}`, kind: 'redirect', label: `link.navaratne.uk/${r.slug}` })
         }
       }
+      for (const s of listSocials({ includeDisabled: true })) {
+        rows.push({ ref: `social:${s.id}`, kind: 'social', label: s.title || s.url })
+      }
       for (const row of rows) {
         const id = `${row.ref}|${row.kind}`
         if (seen.has(id)) continue
@@ -559,7 +693,7 @@ async function handleDashboard(req, res, user) {
   }
 
   const permsFromForm = (form) => {
-    const all = ['redirects', 'analytics', 'settings', 'people']
+    const all = ['redirects', 'analytics', 'socials', 'settings', 'people']
     return all.filter((p) => form[`perm_${p}`] === '1')
   }
 
@@ -622,6 +756,11 @@ async function onRequest(req, res) {
 
   try {
     if (isDashboardHost) {
+      // socials routes win over slug redirects so an alias can never be shadowed
+      if (req.method === 'GET' && matchSocialsRoute(url.pathname)) {
+        const user = sessionUser(req)
+        return await handleDashboard(req, res, user)
+      }
       // slug redirects live on the dashboard host too
       if (req.method === 'GET' && trySlug(req, res, url.pathname)) return
       const user = sessionUser(req)

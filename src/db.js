@@ -1,5 +1,5 @@
 // storage — node:sqlite, zero dependencies
-// tables: users, redirects, pending_hosts, events, settings, sessions
+// tables: users, redirects, pending_hosts, events, settings, sessions, socials
 
 import { DatabaseSync } from 'node:sqlite'
 import { config } from './config.js'
@@ -50,7 +50,7 @@ db.exec(`
 
   CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind TEXT NOT NULL,                     -- redirect | short | fallback | password_deny
+    kind TEXT NOT NULL,                     -- redirect | short | fallback | password_deny | social
     ref TEXT NOT NULL DEFAULT '',           -- host or short path
     destination TEXT NOT NULL DEFAULT '',
     status INTEGER NOT NULL DEFAULT 0,
@@ -66,6 +66,19 @@ db.exec(`
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS socials (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    subtitle TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL,
+    logo TEXT NOT NULL DEFAULT '',       -- auto-looked-up company logo (blank = derived at render)
+    position INTEGER NOT NULL DEFAULT 0, -- display order, normalised by moveSocial()
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
 `)
 
 // ---- settings (navaratne.uk short-link config lives here) ----
@@ -78,7 +91,11 @@ const DEFAULT_SETTINGS = {
   slack_url: 'https://hackclub.enterprise.slack.com/team/U0AEYDUCLKF',
   linkedin_url: 'https://www.linkedin.com/in/jacob-navaratne-53a076405',
   // which navaratne.uk shorts are live
-  shorts_enabled: 'gh,ig,fb,slack,linkedin,lkd'
+  shorts_enabled: 'gh,ig,fb,slack,linkedin,lkd',
+  // Linky Socials: the public page's aliases (first = canonical), title, subtext
+  socials_routes: 'socials,social,links,sm',
+  socials_title: "Jacob's links",
+  socials_sub: 'Everything I build, in one place.'
 }
 
 export function getSetting(key) {
@@ -262,6 +279,59 @@ export function removePendingHost(host) {
 
 export function listPendingHosts() {
   return db.prepare('SELECT * FROM pending_hosts WHERE linked = 0 ORDER BY detected_at DESC').all()
+}
+
+// ---- socials (the Linky Socials link-in-bio page) ----
+
+export function listSocials({ includeDisabled = false } = {}) {
+  const sql = includeDisabled
+    ? 'SELECT * FROM socials ORDER BY position, id'
+    : 'SELECT * FROM socials WHERE enabled = 1 ORDER BY position, id'
+  return db.prepare(sql).all()
+}
+
+export function getSocialById(id) {
+  return db.prepare('SELECT * FROM socials WHERE id = ?').get(id)
+}
+
+export function upsertSocial(s) {
+  const now = new Date().toISOString()
+  if (s.id) {
+    db.prepare(
+      `UPDATE socials SET title = ?, subtitle = ?, url = ?, logo = ?,
+       position = ?, enabled = ?, updated_at = ? WHERE id = ?`
+    ).run(s.title, s.subtitle ?? '', s.url, s.logo ?? '', s.position ?? 0,
+      s.enabled ? 1 : 0, now, s.id)
+    return getSocialById(s.id)
+  }
+  const info = db
+    .prepare(
+      `INSERT INTO socials (title, subtitle, url, logo, position, enabled, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(s.title, s.subtitle ?? '', s.url, s.logo ?? '', s.position ?? 0,
+      s.enabled ? 1 : 0, s.created_by ?? '', now, now)
+  return getSocialById(Number(info.lastInsertRowid))
+}
+
+export function deleteSocial(id) {
+  db.prepare('DELETE FROM socials WHERE id = ?').run(id)
+}
+
+// swap an entry with its neighbour, then renumber everything from the sorted
+// list — normalising keeps positions unique even when rows were all created
+// at the default 0
+export function moveSocial(id, dir) {
+  const rows = listSocials({ includeDisabled: true })
+  const from = rows.findIndex((r) => r.id === id)
+  if (from < 0) return
+  const to = dir === 'up' ? from - 1 : from + 1
+  if (to < 0 || to >= rows.length) return
+  const moved = rows.splice(from, 1)[0]
+  rows.splice(to, 0, moved)
+  const now = new Date().toISOString()
+  const stmt = db.prepare('UPDATE socials SET position = ?, updated_at = ? WHERE id = ?')
+  rows.forEach((row, index) => stmt.run(index, now, row.id))
 }
 
 // ---- events / analytics ----

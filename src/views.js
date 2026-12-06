@@ -4,6 +4,7 @@
 import { esc, ukTime } from './util.js'
 import { config } from './config.js'
 import { can, isSuperAdmin } from './auth.js'
+import { renderSocials, SOCIALS_CSS, deriveLogo } from './socials-render.js'
 
 const FRAPPE = `
 :root {
@@ -100,7 +101,7 @@ td.dest { font-family: var(--mono); font-size: 12.5px; color: var(--subtext1); w
 
 label { display: block; font-size: 13px; font-weight: 600; color: var(--subtext1); margin: 14px 0 5px; }
 label .opt { color: var(--overlay0); font-weight: 400; }
-input[type=text], input[type=url], input[type=password], input[type=email], select {
+input[type=text], input[type=url], input[type=password], input[type=email], input[type=number], select {
   width: 100%; font: inherit; font-size: 14.5px; padding: 9px 12px; border-radius: 8px;
   background: var(--base); border: 1px solid var(--surface1); color: var(--text);
 }
@@ -199,11 +200,12 @@ const linkSvg = `<svg width="42" height="42" viewBox="0 0 24 24" fill="none" ari
   <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" stroke="#ca9ee6" stroke-width="2" stroke-linecap="round"/>
 </svg>`
 
-function shell({ title, body, user, active }) {
+function shell({ title, body, user, active, head = '' }) {
   const nav = []
   if (user) {
     if (can(user, 'redirects')) nav.push(['/', 'Redirects', 'redirects'])
     if (can(user, 'analytics')) nav.push(['/analytics', 'Analytics', 'analytics'])
+    if (can(user, 'socials')) nav.push(['/socials/manage', 'Socials', 'socials'])
     if (can(user, 'settings')) nav.push(['/settings', 'Settings', 'settings'])
     if (can(user, 'people')) nav.push(['/people', 'People', 'people'])
   }
@@ -221,7 +223,7 @@ function shell({ title, body, user, active }) {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)} · Linkly</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71' stroke='%238caaee' stroke-width='2.2' fill='none' stroke-linecap='round'/%3E%3Cpath d='M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71' stroke='%23ca9ee6' stroke-width='2.2' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
-<style>${FRAPPE}</style>
+<style>${FRAPPE}${head}</style>
 </head>
 <body>
 <header class="topbar">
@@ -562,7 +564,7 @@ export function analyticsPage({ user, ref, kind, stats, days = 30 }) {
   const body = `
     <div class="page-head">
       <h1>${esc(ref)}</h1>
-      <span class="badge blue">${kind === 'short' ? 'navaratne.uk short' : 'CNAME redirect'}</span>
+      <span class="badge blue">${kind === 'short' ? 'navaratne.uk short' : kind === 'social' ? 'Social link' : 'CNAME redirect'}</span>
     </div>
     <p class="sub">Last ${days} days · UK time</p>
     <div class="stat-row">
@@ -597,7 +599,7 @@ export function analyticsIndexPage({ user, rows }) {
           <tbody>${rows.map((r) => `
             <tr>
               <td><span class="mono">${esc(r.label || r.ref)}</span></td>
-              <td><span class="badge ${r.kind === 'short' ? 'blue' : 'green'}">${esc(r.kind)}</span></td>
+              <td><span class="badge ${r.kind === 'short' ? 'blue' : r.kind === 'social' ? '' : 'green'}">${esc(r.kind)}</span></td>
               <td style="text-align:right">${r.total}</td>
               <td style="text-align:right"><a class="btn sm" href="/analytics?ref=${encodeURIComponent(r.ref)}&kind=${encodeURIComponent(r.kind)}">Open</a></td>
             </tr>`).join('')}</tbody>
@@ -618,6 +620,7 @@ export function settingsPage({ user, settings, notice, error }) {
       <table>
         <tr><td>Dashboard</td><td class="dest">${esc(config.publicUrl)}</td></tr>
         <tr><td>CNAME target</td><td class="dest">link.navaratne.uk</td></tr>
+        <tr><td>Socials page</td><td class="dest">${esc(config.publicUrl)}/socials</td></tr>
         <tr><td>Log channel</td><td class="dest">${esc(config.slack.logChannel)}</td></tr>
         <tr><td>Fallback</td><td class="dest">${esc(config.fallbackUrl)}</td></tr>
       </table>
@@ -633,6 +636,7 @@ export function peoplePage({ user, people, notice, error, editUser = null }) {
   const allPerms = [
     ['redirects', 'Create & edit redirects'],
     ['analytics', 'View analytics'],
+    ['socials', 'Manage the socials page'],
     ['settings', 'Edit settings (short links)'],
     ['people', 'Manage people']
   ]
@@ -694,4 +698,153 @@ export function peoplePage({ user, people, notice, error, editUser = null }) {
         </div>
       </form>` : ''}`
   return shell({ title: 'People', body, user, active: 'people' })
+}
+
+// ---- Linky Socials ----
+
+// the public link-in-bio page — link.navaratne.uk/socials and its aliases.
+// Rendered with the SAME renderer the navaratne.uk stub imports, so both
+// hosts always show identical markup.
+export function socialsPublicPage({ title, subtitle, entries, canManage }) {
+  const fragment = renderSocials(entries, { theme: 'frappe', base: '', title, subtitle })
+  const manageLink = canManage ? `<a href="/socials/manage">Manage</a> · ` : ''
+  return `<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${esc(title)} · Linkly</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71' stroke='%238caaee' stroke-width='2.2' fill='none' stroke-linecap='round'/%3E%3Cpath d='M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71' stroke='%23ca9ee6' stroke-width='2.2' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>${FRAPPE}</style>
+<style>${SOCIALS_CSS}</style>
+<style>.socials-public { max-width: 600px; }</style>
+</head>
+<body>
+<main class="socials-public">
+  ${fragment}
+  <div class="lys-foot">${manageLink}<a href="${esc(config.publicUrl)}">Powered by Linkly</a></div>
+</main>
+</body>
+</html>`
+}
+
+// super-admin management: page settings, the entry list, add/edit form
+export function socialsManagePage({ user, entries, stats, edit, routes, title, subtitle, notice, error }) {
+  const rows = entries.map((entry, index) => {
+    const st = stats[entry.id] || { total: 0 }
+    const logo = entry.logo || deriveLogo(entry.url)
+    const initial = [...(entry.title || '?')][0]?.toUpperCase() || '?'
+    return `<tr>
+      <td>
+        <div style="display:flex;align-items:center;gap:10px">
+          <span class="lys-ico" style="width:30px;height:30px;border-radius:8px">
+            <span class="lys-mono" style="font-size:13px">${esc(initial)}</span>
+            ${logo ? `<img src="${esc(logo)}" alt="" onerror="this.remove()">` : ''}
+          </span>
+          <div style="min-width:0">
+            <strong>${esc(entry.title)}</strong>
+            ${entry.subtitle ? `<br><span style="color:var(--subtext0);font-size:12.5px">${esc(entry.subtitle)}</span>` : ''}
+          </div>
+        </div>
+      </td>
+      <td class="dest">${esc(entry.url)}</td>
+      <td>${entry.enabled ? '<span class="badge green">Visible</span>' : '<span class="badge red">Hidden</span>'}</td>
+      <td style="text-align:right">${st.total}</td>
+      <td style="text-align:right;white-space:nowrap">
+        <form method="post" action="/socials/move" style="display:inline;margin:0">
+          <input type="hidden" name="id" value="${entry.id}">
+          <input type="hidden" name="dir" value="up">
+          <button class="btn sm" type="submit" ${index === 0 ? 'disabled' : ''} title="Move up">↑</button>
+        </form>
+        <form method="post" action="/socials/move" style="display:inline;margin:0">
+          <input type="hidden" name="id" value="${entry.id}">
+          <input type="hidden" name="dir" value="down">
+          <button class="btn sm" type="submit" ${index === entries.length - 1 ? 'disabled' : ''} title="Move down">↓</button>
+        </form>
+        <a class="btn sm" href="/socials/manage?edit=${entry.id}">Edit</a>
+        <form method="post" action="/socials/delete" style="display:inline;margin:0" onsubmit="return confirm('Delete ${esc(entry.title)}?')">
+          <input type="hidden" name="id" value="${entry.id}">
+          <button class="btn sm danger" type="submit">Delete</button>
+        </form>
+      </td>
+    </tr>`
+  }).join('')
+
+  const pageCard = `
+    <div class="card">
+      <h3>Page &amp; routes</h3>
+      <p class="hint">The public page answers on every route below at <span class="mono">link.navaratne.uk/&lt;route&gt;</span>, and <span class="mono">navaratne.uk/socials</span> mirrors the same data.</p>
+      <form method="post" action="/socials/config">
+        <div class="row">
+          <div>
+            <label for="cfg-title">Page title</label>
+            <input type="text" id="cfg-title" name="title" required maxlength="100" value="${esc(title)}">
+          </div>
+          <div>
+            <label for="cfg-subtitle">Subtitle</label>
+            <input type="text" id="cfg-subtitle" name="subtitle" maxlength="200" value="${esc(subtitle)}">
+          </div>
+        </div>
+        <label for="cfg-routes">Routes <span class="opt">(comma-separated — first one is the canonical URL)</span></label>
+        <input type="text" id="cfg-routes" name="routes" required value="${esc(routes.join(', '))}">
+        <div class="actions">
+          <button class="btn primary" type="submit">Save page settings</button>
+          <a class="btn ghost" href="/socials" target="_blank" rel="noopener">Open public page</a>
+        </div>
+      </form>
+    </div>`
+
+  const entryForm = `
+    <form class="card" method="post" action="/socials/save">
+      <h3>${edit ? `Edit ${esc(edit.title)}` : 'Add an entry'}</h3>
+      <p class="hint">Title and destination are required. Leave the logo blank and the company's icon is looked up from the URL automatically.</p>
+      <input type="hidden" name="id" value="${edit ? edit.id : ''}">
+      <div class="row">
+        <div>
+          <label for="social-title">Title <span class="opt">(required)</span></label>
+          <input type="text" id="social-title" name="title" required maxlength="100" placeholder="Instagram" value="${esc(edit?.title || '')}">
+        </div>
+        <div>
+          <label for="social-subtitle">Subtext <span class="opt">(one short line)</span></label>
+          <input type="text" id="social-subtitle" name="subtitle" maxlength="200" placeholder="Photos and behind the scenes" value="${esc(edit?.subtitle || '')}">
+        </div>
+      </div>
+      <label for="social-url">Destination URL <span class="opt">(required)</span></label>
+      <input type="url" id="social-url" name="url" required placeholder="https://www.instagram.com/" value="${esc(edit?.url || '')}">
+      <label for="social-logo">Logo <span class="opt">(blank = auto-looked-up from the URL)</span></label>
+      <input type="url" id="social-logo" name="logo" placeholder="https://… (auto)" value="${esc(edit?.logo || '')}">
+      <label class="check">
+        <input type="checkbox" name="enabled" value="1" ${!edit || edit.enabled ? 'checked' : ''}>
+        <span>Visible on the public page<span class="desc">Hide without deleting — hidden entries stay in this list.</span></span>
+      </label>
+      <div class="actions">
+        <button class="btn primary" type="submit">${edit ? 'Save changes' : 'Add entry'}</button>
+        ${edit ? '<a class="btn ghost" href="/socials/manage">Cancel</a>' : ''}
+      </div>
+    </form>`
+
+  const body = `
+    ${notice ? `<div class="toast">${esc(notice)}</div>` : ''}
+    ${error ? `<div class="toast err">${esc(error)}</div>` : ''}
+    <div class="page-head">
+      <h1>Socials</h1>
+      <span class="badge blue">${entries.length} ${entries.length === 1 ? 'entry' : 'entries'}</span>
+      <a class="btn sm" href="/socials" target="_blank" rel="noopener">Open public page</a>
+    </div>
+    <p class="sub">The link-in-bio page — every tap goes through <span class="mono">/s/&lt;id&gt;</span> first, so all clicks are tracked.</p>
+    ${pageCard}
+    ${entryForm}
+    <h2>Entries</h2>
+    ${entries.length ? `
+      <div class="card" style="padding:6px 12px;overflow-x:auto">
+        <table>
+          <thead><tr><th>Entry</th><th>Destination</th><th>Status</th><th style="text-align:right">Clicks (30d)</th><th></th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>` : `
+      <div class="empty">
+        <strong>No social links yet</strong>
+        Add your first entry above — Instagram, GitHub, LinkedIn — and it goes live on the public page immediately.
+      </div>`}`
+  return shell({ title: 'Socials', body, user, active: 'socials', head: `<style>${SOCIALS_CSS}</style>` })
 }
